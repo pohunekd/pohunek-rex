@@ -151,6 +151,18 @@ local function apply(op)
   end
 end
 
+-- A question without an answer ends the action. Closing a prompt on purpose is
+-- silent; every other reason is worth a log line [rexdocs: When There Is No
+-- Answer].
+local function unanswered(what, why, detail)
+  if why ~= "cancelled" then
+    rex.log(
+      "warn",
+      "pohunek-rex: " .. what .. ": " .. tostring(why) .. " " .. tostring(detail or "")
+    )
+  end
+end
+
 -- The action takes a session id so a script or the CLI can run it with nobody
 -- there to answer the picker.
 local function action_sessions(_, args)
@@ -164,9 +176,7 @@ local function action_sessions(_, args)
       items = picker.items,
     }
     if session_id == nil then
-      if why ~= "cancelled" then
-        rex.log("warn", "pohunek-rex: nothing picked: " .. tostring(why) .. " " .. tostring(detail or ""))
-      end
+      unanswered("nothing picked", why, detail)
       return
     end
   end
@@ -202,6 +212,77 @@ local function action_doctor()
   }
 end
 
+-- Picks a runtime, a project, a branch and a name, then starts the session in a
+-- new tab. The tab runs `pohunek-rex new`, which asks for the prompt there, so
+-- creating the session never waits inside an action (plan A2).
+local function action_new()
+  local runtimes = run({ "runtimes" })
+  local agent, why, detail = rex.ui.pick{
+    title = runtimes.title,
+    placeholder = "Filter runtimes",
+    items = runtimes.items,
+  }
+  if agent == nil then
+    unanswered("no runtime", why, detail)
+    return
+  end
+
+  local projects = run({ "projects" })
+  local project
+  project, why, detail = rex.ui.pick{
+    title = projects.title,
+    placeholder = "Filter projects",
+    items = projects.items,
+  }
+  if project == nil then
+    unanswered("no project", why, detail)
+    return
+  end
+
+  -- "-" is the project the binary prints for "No project".
+  local branch
+  branch, why, detail = rex.ui.input{ title = "Branch (empty: no worktree)" }
+  if branch == nil then
+    unanswered("no branch", why, detail)
+    return
+  end
+
+  local name
+  name, why, detail = rex.ui.input{ title = "Session name (empty: default)" }
+  if name == nil then
+    unanswered("no name", why, detail)
+    return
+  end
+
+  local argv = { cfg.bin, "--pohunek-bin", cfg.pohunek, "new", "--agent", agent }
+  if project ~= "-" then
+    table.insert(argv, "--project")
+    table.insert(argv, project)
+  end
+  if branch ~= "" then
+    table.insert(argv, "--branch")
+    table.insert(argv, branch)
+  end
+  if name ~= "" then
+    table.insert(argv, "--name")
+    table.insert(argv, name)
+  end
+  table.insert(argv, "--rex-bin")
+  table.insert(argv, cfg.rex_bin)
+
+  local label = name ~= "" and name or agent
+  local created, err = rex.call("session.create", {
+    label = label .. " (starting)",
+    initial_windows = {
+      { window_label = label, layout = term(argv) },
+    },
+  })
+  if created == nil then
+    error("pohunek-rex: session.create failed: " .. tostring(err), 0)
+  end
+  select_session(created.session_id)
+end
+
 function M.setup(given)
   check_cfg(given)
   cfg = given
@@ -215,6 +296,13 @@ function M.setup(given)
   }
 
   rex.action{
+    name = "pohunek_new",
+    title = "Pohunek: New Session",
+    description = "Start a Pohunek session of any runtime in a new Rex tab.",
+    run = action_new,
+  }
+
+  rex.action{
     name = "pohunek_doctor",
     title = "Pohunek: Doctor",
     description = "Show the checks that `pohunek-rex doctor` runs.",
@@ -225,6 +313,7 @@ function M.setup(given)
   -- shortcut [rexdocs: Key Modes].
   rex.bind(cfg.mode_key, "client.mode.enter", { name = "pohunek", once = true })
   rex.bind("pohunek/s", "pohunek_sessions")
+  rex.bind("pohunek/n", "pohunek_new")
   rex.bind("pohunek/d", "pohunek_doctor")
 
   return M
