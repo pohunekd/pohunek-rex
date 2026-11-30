@@ -522,7 +522,11 @@ fn log_refusal(refusal: &Refusal) {
 /// `com.superlogical.fs.` prefix is refused with them: the fs block (`rex
 /// cp`) must not be driven through this bridge at all. Port forwards have no
 /// method in this revision, and a method that is in neither set stays
-/// `method_not_found`.
+/// `method_not_found`. The served terminal block methods (`title`, `pwd`,
+/// `program_status`, `process`, `set_theme`, `resize`, `size`, `format`,
+/// `write`) are not in the list: the `TERMINAL_CREATOR.` arm in
+/// `handle_request` serves them, so a client following `help.all` or
+/// `/api/help` can actually call them.
 fn is_refused_method(method: &str) -> bool {
     const REFUSED: &[&str] = &[
         "block.close",
@@ -544,22 +548,13 @@ fn is_refused_method(method: &str) -> bool {
         "com.superlogical.terminal.clear",
         "com.superlogical.terminal.clipboard_read",
         "com.superlogical.terminal.download_begin",
-        "com.superlogical.terminal.format",
         "com.superlogical.terminal.input_mode",
         "com.superlogical.terminal.list_dir",
         "com.superlogical.terminal.modes",
         "com.superlogical.terminal.ports",
-        "com.superlogical.terminal.process",
         "com.superlogical.terminal.program_resume_records",
-        "com.superlogical.terminal.program_status",
-        "com.superlogical.terminal.pwd",
         "com.superlogical.terminal.reset",
-        "com.superlogical.terminal.resize",
-        "com.superlogical.terminal.set_theme",
-        "com.superlogical.terminal.size",
-        "com.superlogical.terminal.title",
         "com.superlogical.terminal.upload_begin",
-        "com.superlogical.terminal.write",
         "com.superlogical.tunnel.info",
         "focus_history.reverse",
         "hosts.put",
@@ -2045,6 +2040,13 @@ mod tests {
             "hosts.put",
             "com.superlogical.fs.stat",
             "com.superlogical.fs.mkdir",
+            // The unserved terminal block methods stay refused: the bridge
+            // has no handler for them, so an explicit error is better than
+            // `method_not_found`.
+            "com.superlogical.terminal.clear",
+            "com.superlogical.terminal.modes",
+            "com.superlogical.terminal.reset",
+            "com.superlogical.terminal.blob_read",
         ] {
             assert!(is_refused_method(method), "{method} must be refused");
         }
@@ -2061,11 +2063,21 @@ mod tests {
             "session.own_block",
             "session.describe_block",
             "block.method",
-            "block.own",
-            "block.resize",
             "block_creator.list",
             "data.connect",
             "target.resolve",
+            // The served terminal block methods (`handle_request`'s
+            // `TERMINAL_CREATOR.` arm): a client following `help.all` must be
+            // able to call them.
+            "com.superlogical.terminal.title",
+            "com.superlogical.terminal.pwd",
+            "com.superlogical.terminal.program_status",
+            "com.superlogical.terminal.process",
+            "com.superlogical.terminal.set_theme",
+            "com.superlogical.terminal.resize",
+            "com.superlogical.terminal.size",
+            "com.superlogical.terminal.format",
+            "com.superlogical.terminal.write",
         ] {
             assert!(
                 !is_refused_method(method),
