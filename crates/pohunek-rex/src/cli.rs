@@ -1,4 +1,4 @@
-//! The command line: one global `--pohunek-bin` and one subcommand.
+//! The command line: one global `--pohunek-bin` flag before the subcommand.
 
 use std::path::PathBuf;
 
@@ -26,6 +26,36 @@ pub enum Command {
     Open {
         /// Pohunek session id, as `sessions` prints it.
         session_id: String,
+    },
+    /// Print the runtime picker: title and items.
+    Runtimes,
+    /// Print the project picker: title and items.
+    Projects,
+    /// Start a Pohunek session in this pane, then become `pohunek attach`.
+    ///
+    /// Runs outside the Rex action, because creating a session may take far
+    /// longer than an action may last. The prompt is read from stdin, never from
+    /// argv.
+    New {
+        /// Installed runtime or host profile, as `runtimes` lists it.
+        #[arg(long, value_name = "AGENT")]
+        agent: String,
+
+        /// Project id or label on the target host.
+        #[arg(long, value_name = "PROJECT")]
+        project: Option<String>,
+
+        /// Branch of a dedicated worktree, taken from the project's checkout.
+        #[arg(long, value_name = "BRANCH")]
+        branch: Option<String>,
+
+        /// Name for the Pohunek session and its Rex tab.
+        #[arg(long, value_name = "NAME")]
+        name: Option<String>,
+
+        /// Absolute path of the `rex` CLI, used to relabel the tab.
+        #[arg(long, value_name = "PATH")]
+        rex_bin: PathBuf,
     },
     /// Print the environment and CLI checks.
     Doctor,
