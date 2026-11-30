@@ -59,6 +59,10 @@ pub enum RefuseReason {
     /// The logind remote host is one of the host's own addresses; refused
     /// even when it is on the allowlist.
     OwnAddressRefused,
+    /// The peer's logind session state is not `active`. logind may define
+    /// more states later, so anything but the measured state of a healthy
+    /// ssh login is refused.
+    SessionNotActive,
     /// The peer's logind session is being torn down, so the login it names
     /// has ended: a forked process left in the scope must not reach the
     /// bridge after its owner logged out.
@@ -84,6 +88,7 @@ impl RefuseReason {
             Self::RemoteHostUnlisted => "remote_host_unlisted",
             Self::LoopbackRefused => "loopback_refused",
             Self::OwnAddressRefused => "own_address_refused",
+            Self::SessionNotActive => "session_not_active",
             Self::SessionClosing => "session_closing",
             Self::SharedWithLiveSession => "shared_with_live_session",
             Self::LiveScopesTimedOut => "live_scopes_timeout",
@@ -101,7 +106,7 @@ pub struct LogindRecord {
     /// The remote host, as logind reports it; empty when there is none.
     pub remote_host: String,
     /// The logind session state, for example `active`, `online` or `closing`.
-    /// A session being torn down reports `closing`.
+    /// Only `active` is admitted; every other value fails closed.
     pub state: String,
 }
 
@@ -149,10 +154,10 @@ pub enum Verdict {
 ///
 /// The order follows the design: the peer must be the bridge owner's uid, its
 /// cgroup must name the owner's logind session scope, logind must attest the
-/// session, the session must not be one being torn down, the session must be an
-/// sshd login from an allowlisted remote IP literal that is neither loopback
-/// nor one of the host's own addresses, and the session scope must not hold a
-/// live Pohunek session.
+/// session, the session state must be `active`, the session must be an sshd
+/// login from an allowlisted remote IP literal that is neither loopback nor one
+/// of the host's own addresses, and the session scope must not hold a live
+/// Pohunek session.
 #[must_use]
 pub fn decide(d: &Decision<'_>) -> Verdict {
     // 1. The peer must run as the bridge owner's uid.
@@ -173,10 +178,14 @@ pub fn decide(d: &Decision<'_>) -> Verdict {
     let Some(record) = d.logind else {
         return Verdict::Refuse(RefuseReason::LogindUnavailable);
     };
-    // 4. The session must still be a live login: one being torn down must
-    // not stay reachable through the processes it left in its scope.
-    if record.state == LOGIND_STATE_CLOSING {
-        return Verdict::Refuse(RefuseReason::SessionClosing);
+    // 4. The session must still be a live login. Only the measured state of a
+    // healthy ssh login is admitted: a state logind adds later, or `online`,
+    // must not slip through a denylist, so every other value fails closed.
+    if record.state != LOGIND_STATE_ACTIVE {
+        if record.state == LOGIND_STATE_CLOSING {
+            return Verdict::Refuse(RefuseReason::SessionClosing);
+        }
+        return Verdict::Refuse(RefuseReason::SessionNotActive);
     }
     // 5. The session must be an sshd login from an allowlisted remote address.
     if record.service != SSHD_SERVICE {
@@ -1030,6 +1039,31 @@ mod tests {
             ..Case::ssh_login()
         };
         assert_eq!(case.run(), Verdict::Refuse(RefuseReason::SessionClosing));
+    }
+
+    #[test]
+    fn only_an_active_session_state_is_admitted() {
+        let rows = [
+            (LOGIND_STATE_ACTIVE, None),
+            ("online", Some(RefuseReason::SessionNotActive)),
+            (LOGIND_STATE_CLOSING, Some(RefuseReason::SessionClosing)),
+            ("future-state", Some(RefuseReason::SessionNotActive)),
+            ("", Some(RefuseReason::SessionNotActive)),
+        ];
+        for (state, reason) in rows {
+            let case = Case {
+                logind: Some(LogindRecord {
+                    state: state.to_owned(),
+                    ..record(SSHD_SERVICE, true, "203.0.113.7")
+                }),
+                ..Case::ssh_login()
+            };
+            let expected = match reason {
+                Some(reason) => Verdict::Refuse(reason),
+                None => Verdict::Admit,
+            };
+            assert_eq!(case.run(), expected, "state {state:?}");
+        }
     }
 
     #[test]
