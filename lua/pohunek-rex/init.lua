@@ -57,12 +57,18 @@ local function run(args, stdin)
   return decoded
 end
 
--- The layout of an attach pane: `pohunek attach <id>` without a shell, so the
+-- The layout of an attach or action pane: a command without a shell, so the
 -- foreground command line is the one a Rex resume rule matches [plan D-4].
-local function term(argv)
+-- `keep_open` leaves the pane on screen after the program exits, which the diff
+-- pane needs to show its output.
+local function term(argv, keep_open)
+  local options = { command = argv, shell = "none" }
+  if keep_open then
+    options.exit = { on_completion = false }
+  end
   return rex.layout.block{
     flavor = "com.superlogical.terminal.shell",
-    options = { command = argv, shell = "none" },
+    options = options,
   }
 end
 
@@ -192,23 +198,40 @@ local function unanswered(what, why, detail)
   end
 end
 
--- Picks a session from `kind` (`sessions` or `tree`) and applies the ops of
--- `subcommand` (`open` or `open-tree`). A session id in the arguments skips the
--- picker, so a script or the CLI can run this with nobody there to answer it.
-local function pick_and_open(kind, subcommand, args)
-  local session_id = args.session_id
+-- Picks a session from the `kind` picker (`sessions` or `tree`), unless the
+-- arguments already name one. Returns the id and the item's title, or nothing
+-- when the question was closed.
+local function pick_session(kind, given)
+  if given ~= nil then
+    return given, nil
+  end
+
+  local picker = run({ kind })
+  local why, detail
+  local session_id
+  session_id, why, detail = rex.ui.pick{
+    title = picker.title,
+    placeholder = "Filter sessions",
+    items = picker.items,
+  }
   if session_id == nil then
-    local picker = run({ kind })
-    local why, detail
-    session_id, why, detail = rex.ui.pick{
-      title = picker.title,
-      placeholder = "Filter sessions",
-      items = picker.items,
-    }
-    if session_id == nil then
-      unanswered("nothing picked", why, detail)
-      return
+    unanswered("nothing picked", why, detail)
+    return nil
+  end
+
+  for _, item in ipairs(picker.items) do
+    if item.id == session_id then
+      return session_id, item.title
     end
+  end
+  return session_id, session_id
+end
+
+-- Picks a session and applies the ops of `subcommand` (`open` or `open-tree`).
+local function pick_and_open(kind, subcommand, args)
+  local session_id = pick_session(kind, args.session_id)
+  if session_id == nil then
+    return
   end
 
   apply_ops({ subcommand, session_id })
@@ -226,6 +249,117 @@ end
 -- A root and everything alive under it: one window per live session.
 local function action_open_tree(_, args)
   pick_and_open("tree", "open-tree", args)
+end
+
+-- Sends a prompt to one session. The text goes to the binary on stdin, never
+-- through argv [plan D-5].
+local function action_prompt(_, args)
+  local session_id = pick_session("sessions", args.session_id)
+  if session_id == nil then
+    return
+  end
+
+  local text = args.text
+  if text == nil then
+    local why, detail
+    text, why, detail = rex.ui.input{ title = "Prompt" }
+    if text == nil then
+      unanswered("no prompt", why, detail)
+      return
+    end
+  end
+
+  run({ "send-prompt", session_id }, text)
+end
+
+-- The session's diff in a split beside this pane, through the configured pager.
+local function action_diff(ctx, args)
+  local session_id = pick_session("sessions", args.session_id)
+  if session_id == nil then
+    return
+  end
+
+  local argv = { cfg.bin, "--pohunek-bin", cfg.pohunek, "diff", session_id, "--pager" }
+  for _, part in ipairs(cfg.pager) do
+    table.insert(argv, part)
+  end
+
+  local request = {
+    direction = "vertical",
+    side = "after",
+    layout = term(argv, true),
+  }
+  -- Without a block to split beside, the server splits the focused block.
+  if ctx.block_id ~= nil then
+    request.anchor_id = ctx.block_id
+  end
+
+  local split, err = rex.session.new_split(request)
+  if split == nil then
+    error("pohunek-rex: new_split failed: " .. tostring(err), 0)
+  end
+end
+
+-- Stops one session in the background: a stop may outlast the action, so the
+-- binary writes its outcome to `log_dir/stop.jsonl` instead of this pane.
+local function action_stop(_, args)
+  local session_id, title = pick_session("sessions", args.session_id)
+  if session_id == nil then
+    return
+  end
+
+  -- A session named by the caller is already a deliberate choice.
+  if args.session_id == nil then
+    local answer, why, detail = rex.ui.pick{
+      title = "Stop " .. tostring(title) .. "?",
+      items = { "Stop", "Cancel" },
+    }
+    if answer == nil then
+      unanswered("not stopped", why, detail)
+      return
+    end
+    if answer ~= "Stop" then
+      return
+    end
+  end
+
+  local handle, err = rex.exec.start({
+    cfg.bin,
+    "--pohunek-bin",
+    cfg.pohunek,
+    "stop",
+    session_id,
+    "--log-file",
+    cfg.log_dir .. "/stop.jsonl",
+  }, { detach = true })
+  if handle == nil then
+    error("pohunek-rex: could not start stop: " .. tostring(err), 0)
+  end
+end
+
+-- Renames one session; the name is what every later list, tree and tab shows.
+local function action_rename(_, args)
+  local session_id, title = pick_session("sessions", args.session_id)
+  if session_id == nil then
+    return
+  end
+
+  local name = args.name
+  if name == nil then
+    local why, detail
+    name, why, detail = rex.ui.input{ title = "New name", value = title or "" }
+    if name == nil then
+      unanswered("no name", why, detail)
+      return
+    end
+  end
+
+  run({ "rename", session_id, name })
+end
+
+-- Opens the first blocked session; with none blocked there is nothing to do.
+local function action_next_blocked()
+  apply_ops({ "next-blocked" })
 end
 
 local function action_doctor()
@@ -346,6 +480,45 @@ function M.setup(given)
   }
 
   rex.action{
+    name = "pohunek_prompt",
+    title = "Pohunek: Send Prompt",
+    description = "Pick a session and send it a prompt.",
+    args = { session_id = "string?", text = "string?" },
+    run = action_prompt,
+  }
+
+  rex.action{
+    name = "pohunek_diff",
+    title = "Pohunek: Diff",
+    description = "Pick a session and show its worktree diff in a split beside this pane.",
+    args = { session_id = "string?" },
+    run = action_diff,
+  }
+
+  rex.action{
+    name = "pohunek_stop",
+    title = "Pohunek: Stop Session",
+    description = "Pick a session and stop it in the background; the outcome lands in log_dir/stop.jsonl.",
+    args = { session_id = "string?" },
+    run = action_stop,
+  }
+
+  rex.action{
+    name = "pohunek_rename",
+    title = "Pohunek: Rename Session",
+    description = "Pick a session and give it a new name.",
+    args = { session_id = "string?", name = "string?" },
+    run = action_rename,
+  }
+
+  rex.action{
+    name = "pohunek_next_blocked",
+    title = "Pohunek: Next Blocked",
+    description = "Open the first session that waits for an answer.",
+    run = action_next_blocked,
+  }
+
+  rex.action{
     name = "pohunek_new",
     title = "Pohunek: New Session",
     description = "Start a Pohunek session of any runtime in a new Rex tab.",
@@ -366,7 +539,13 @@ function M.setup(given)
   rex.bind("pohunek/t", "pohunek_tree")
   rex.bind("pohunek/o", "pohunek_open_tree")
   rex.bind("pohunek/n", "pohunek_new")
-  rex.bind("pohunek/d", "pohunek_doctor")
+  rex.bind("pohunek/p", "pohunek_prompt")
+  rex.bind("pohunek/d", "pohunek_diff")
+  rex.bind("pohunek/x", "pohunek_stop")
+  rex.bind("pohunek/r", "pohunek_rename")
+  rex.bind("pohunek/b", "pohunek_next_blocked")
+  -- The plan gives `d` to the diff, so the doctor check moves to `h`.
+  rex.bind("pohunek/h", "pohunek_doctor")
 
   -- A restarted Rex hands a pane its saved program back, and a resume rule is
   -- what says that program may be `pohunek attach <id>` again. Attach panes

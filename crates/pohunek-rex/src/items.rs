@@ -42,6 +42,15 @@ pub fn capped(kind: &str, mut items: Vec<PickItem>) -> (String, Vec<PickItem>) {
     (picker_title(kind, total, items.len()), items)
 }
 
+/// The blocked session the picker would show first: the newest one, because
+/// blocked sessions sort first and newest first inside the group.
+pub fn first_blocked(sessions: &[Session]) -> Option<&Session> {
+    sessions
+        .iter()
+        .filter(|session| session.activity.as_deref() == Some("blocked"))
+        .max_by(|a, b| a.updated_at.cmp(&b.updated_at))
+}
+
 /// The sessions as picker items: blocked first, then working, then idle, then
 /// the rest, and newest first inside each group.
 pub fn session_items(sessions: &[Session]) -> Vec<PickItem> {

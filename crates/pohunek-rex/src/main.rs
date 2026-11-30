@@ -45,6 +45,23 @@ fn run() -> Result<()> {
         Command::Tree => tree(&pohunek)?,
         Command::Open { session_id } => open(&pohunek, session_id)?,
         Command::OpenTree { root_id } => open_tree(&pohunek, root_id)?,
+        Command::NextBlocked => next_blocked(&pohunek)?,
+        Command::SendPrompt { session_id } => send_prompt(&pohunek, session_id)?,
+        Command::Rename { session_id, name } => rename(&pohunek, session_id, name)?,
+        Command::Stop {
+            session_id,
+            log_file,
+        } => stop(&pohunek, session_id, log_file)?,
+        Command::Diff { session_id, pager } => {
+            // The pane keeps the pager's output, so a failure waits for Enter
+            // the way `new` does instead of closing on the reader.
+            if let Err(error) = show_diff(&pohunek, session_id, pager) {
+                eprintln!("{error:#}");
+                wait_for_enter();
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
         Command::Runtimes => runtimes(&pohunek)?,
         Command::Projects => projects(&pohunek)?,
         Command::Doctor => doctor(&pohunek, &cli.pohunek_bin),
@@ -111,6 +128,130 @@ fn tree(pohunek: &Pohunek) -> Result<Value> {
     let nodes = tree::forest(&sessions);
     let (title, items) = items::capped("tree", items::tree_items(&nodes));
     Ok(json!({ "title": title, "items": items }))
+}
+
+/// `{"ops": [...]}` of the first blocked session, or none when there is none.
+fn next_blocked(pohunek: &Pohunek) -> Result<Value> {
+    let rex_sessions = ops::parse_rex_sessions(&read_stdin()?)?;
+    let sessions = list_sessions(pohunek)?;
+    let Some(target) = items::first_blocked(&sessions) else {
+        return Ok(json!({ "ops": [] }));
+    };
+    let nodes = tree::forest(&sessions);
+    let node = tree::node_of(&nodes, &target.id)
+        .with_context(|| format!("no Pohunek session with id {}", target.id))?;
+    Ok(json!({ "ops": ops::open_target(node.root(), node, &rex_sessions) }))
+}
+
+/// Sends the prompt on stdin to one session. Prints `{}`.
+fn send_prompt(pohunek: &Pohunek, session_id: &str) -> Result<Value> {
+    let mut prompt = String::new();
+    std::io::stdin()
+        .read_to_string(&mut prompt)
+        .context("failed to read the prompt from stdin")?;
+    pohunek.call(
+        &["session", "input", session_id, "--stdin"],
+        Some(prompt.as_bytes()),
+    )?;
+    Ok(json!({}))
+}
+
+/// Renames one session. Prints `{}`.
+fn rename(pohunek: &Pohunek, session_id: &str, name: &str) -> Result<Value> {
+    pohunek.call(&["session", "rename", session_id, name], None)?;
+    Ok(json!({}))
+}
+
+/// Stops one session and appends `{ts, id, ok}` or `{ts, id, err}` to the log.
+///
+/// `ts` is seconds since the Unix epoch. The caller runs this detached, because
+/// a stop may take minutes, so the log file is the only report it gets.
+fn stop(pohunek: &Pohunek, session_id: &str, log_file: &Path) -> Result<Value> {
+    let result = pohunek.call(&["session", "stop", session_id], None);
+    let line = match &result {
+        Ok(_) => json!({ "ts": now_seconds(), "id": session_id, "ok": true }),
+        Err(error) => json!({ "ts": now_seconds(), "id": session_id, "err": format!("{error:#}") }),
+    };
+    append_line(log_file, &line.to_string())?;
+    result?;
+    Ok(json!({}))
+}
+
+/// Runs `pohunek session diff <id>` with its output piped into the pager.
+///
+/// Two processes and no shell: the diff's stdout is the pager's stdin, so the
+/// pane shows the pager and the diff never has to fit in memory.
+fn show_diff(pohunek: &Pohunek, session_id: &str, pager: &[String]) -> Result<()> {
+    let (program, arguments) = pager
+        .split_first()
+        .context("--pager needs a program, such as `less -R`")?;
+
+    let mut diff = Process::new(pohunek.bin())
+        .args(["session", "diff", session_id])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .with_context(|| format!("failed to run {}", pohunek.bin().display()))?;
+    let diff_stdout = diff
+        .stdout
+        .take()
+        .context("failed to read the output of `pohunek session diff`")?;
+
+    let mut pager_child = Process::new(program)
+        .args(arguments)
+        .stdin(Stdio::from(diff_stdout))
+        .spawn()
+        .with_context(|| format!("failed to run the pager {program}"))?;
+
+    let diff_status = diff
+        .wait()
+        .context("failed to wait for `pohunek session diff`")?;
+    if !diff_status.success() {
+        // A pager that is still open is sitting on empty input, so it is
+        // stopped here; one that already left is a person who quit early,
+        // which is not an error.
+        match pager_child
+            .try_wait()
+            .context("failed to check the pager")?
+        {
+            Some(status) if status.success() => return Ok(()),
+            Some(status) => bail!("the pager {program} exited with {status}"),
+            None => {
+                let _ = pager_child.kill();
+                let _ = pager_child.wait();
+                bail!("pohunek session diff exited with {diff_status}");
+            }
+        }
+    }
+
+    let pager_status = pager_child
+        .wait()
+        .with_context(|| format!("failed to wait for the pager {program}"))?;
+    if !pager_status.success() {
+        bail!("the pager {program} exited with {pager_status}");
+    }
+    Ok(())
+}
+
+/// Appends one line to `path`, creating the directory that holds it.
+fn append_line(path: &Path, line: &str) -> Result<()> {
+    if let Some(directory) = path.parent().filter(|path| !path.as_os_str().is_empty()) {
+        std::fs::create_dir_all(directory)
+            .with_context(|| format!("failed to create {}", directory.display()))?;
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .with_context(|| format!("failed to open {}", path.display()))?;
+    writeln!(file, "{line}").with_context(|| format!("failed to write {}", path.display()))
+}
+
+fn now_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or_default()
 }
 
 /// The picker of installed runtimes: `pohunek host inspect local` reports them.
