@@ -129,13 +129,12 @@ impl Backend {
         block_id: &str,
         method: &str,
         args: &Value,
-        size: (u16, u16),
     ) -> RexResult<Value> {
         match self {
-            Self::Fake(fake) => fake.block_method(session_id, block_id, method, args, size),
+            Self::Fake(fake) => fake.block_method(session_id, block_id, method, args),
             Self::Pohunek(pohunek) => {
                 pohunek
-                    .block_method(session_id, block_id, method, args, size)
+                    .block_method(session_id, block_id, method, args)
                     .await
             }
         }
@@ -156,20 +155,17 @@ impl Backend {
 
     /// Open the bytes of one block's data connection.
     ///
-    /// `size` is the size a Rex client asked for, and `None` when no client
-    /// has sized the block. The second value is the size the stream should
-    /// announce: the client's, otherwise the one the backend reads from its
-    /// own source, otherwise `None` (announce the default without asking the
-    /// source to change).
+    /// The second value is the size the stream should announce: the one the
+    /// backend reads from its own source, or `None` when it has none (then the
+    /// client is told the default size without the source changing).
     pub async fn open_data(
         &self,
         session_id: &str,
         block_id: &str,
-        size: Option<(u16, u16)>,
     ) -> RexResult<(Source, Option<(u16, u16)>)> {
         match self {
-            Self::Fake(fake) => fake.open_data(session_id, block_id, size),
-            Self::Pohunek(pohunek) => pohunek.open_data(session_id, block_id, size).await,
+            Self::Fake(fake) => fake.open_data(session_id, block_id),
+            Self::Pohunek(pohunek) => pohunek.open_data(session_id, block_id).await,
         }
     }
 

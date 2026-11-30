@@ -1,10 +1,11 @@
 //! JSON lines logging for the spike: one object per line, fields flattened.
 //!
-//! The bridge writes every control request and response here, so
+//! The bridge and the probe write their control traffic here, so
 //! `docs/spike-d.md` can name the methods Rex.app and the `rex` CLI really
-//! called. Terminal payload bytes are never logged, and the file is opened
-//! 0600: it records method names and counts only, but it is still a record of
-//! one person's terminal use.
+//! called. Both log frame sizes and field names, never a payload: a request can
+//! carry typed keyboard input, and a welcome or a data.connect response can
+//! carry a token. The file is opened 0600 because it is still a record of one
+//! person's terminal use; terminal bytes go to capture files that are 0600 too.
 
 use std::fs::{File, OpenOptions};
 use std::io;

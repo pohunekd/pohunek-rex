@@ -67,9 +67,6 @@ pub struct Inner {
     snapshot: Vec<u8>,
     /// Data tickets, valid until `issued + TICKET_TTL`.
     tickets: Mutex<HashMap<[u8; 16], Ticket>>,
-    /// The size a Rex client asked for, per block. `None` until a client sizes
-    /// the block: the daemon's own size is the truth until then.
-    blocks: Mutex<HashMap<String, (u16, u16)>>,
     /// One input sender per data connection, keyed by the control client that
     /// minted its ticket. A connection clears only its own entry.
     inputs: Mutex<InputSlots>,
@@ -98,14 +95,16 @@ struct Ticket {
 /// The input sender of one open data connection.
 struct InputSlot {
     connection: u64,
-    block_id: String,
     sender: mpsc::Sender<Vec<u8>>,
 }
 
 /// Which data connection of which control client may type into which block.
+///
+/// One entry per (control client, block): a client that watches two blocks has
+/// one sender for each, and neither replaces the other.
 #[derive(Default)]
 struct InputSlots {
-    slots: HashMap<String, InputSlot>,
+    slots: HashMap<(String, String), InputSlot>,
 }
 
 impl InputSlots {
@@ -117,54 +116,33 @@ impl InputSlots {
         sender: mpsc::Sender<Vec<u8>>,
     ) {
         self.slots.insert(
-            owner.to_string(),
-            InputSlot {
-                connection,
-                block_id: block_id.to_string(),
-                sender,
-            },
+            (owner.to_string(), block_id.to_string()),
+            InputSlot { connection, sender },
         );
     }
 
     /// Drop the entry of one data connection, and only while it is still that
-    /// connection's entry: a client that opened a second connection keeps it.
-    fn release(&mut self, owner: &str, connection: u64) {
+    /// connection's entry: a client that opened a second connection to the same
+    /// block keeps it.
+    fn release(&mut self, owner: &str, block_id: &str, connection: u64) {
+        let key = (owner.to_string(), block_id.to_string());
         if self
             .slots
-            .get(owner)
+            .get(&key)
             .is_some_and(|slot| slot.connection == connection)
         {
-            self.slots.remove(owner);
+            self.slots.remove(&key);
         }
     }
 
     fn get(&self, owner: &str, block_id: &str) -> Option<mpsc::Sender<Vec<u8>>> {
         self.slots
-            .get(owner)
-            .filter(|slot| slot.block_id == block_id)
+            .get(&(owner.to_string(), block_id.to_string()))
             .map(|slot| slot.sender.clone())
     }
 }
 
 impl Inner {
-    /// The size a Rex client asked for, or `None` before any client sized it.
-    fn size(&self, block_id: &str) -> Option<(u16, u16)> {
-        self.blocks.lock().expect("blocks").get(block_id).copied()
-    }
-
-    /// The size to report to a client that asks: the requested one, or the
-    /// default the bridge reports before a client sizes the block.
-    fn reported_size(&self, block_id: &str) -> (u16, u16) {
-        self.size(block_id).unwrap_or(DEFAULT_SIZE)
-    }
-
-    fn set_size(&self, block_id: &str, size: (u16, u16)) {
-        self.blocks
-            .lock()
-            .expect("blocks")
-            .insert(block_id.to_string(), size);
-    }
-
     fn next_connection(&self) -> u64 {
         self.connections.fetch_add(1, Ordering::Relaxed) + 1
     }
@@ -185,11 +163,11 @@ impl Inner {
 
     /// Drop the entry of one data connection, and only that entry: a later
     /// connection of the same client keeps its own sender.
-    fn release_input(&self, owner: &str, connection: u64) {
+    fn release_input(&self, owner: &str, block_id: &str, connection: u64) {
         self.inputs
             .lock()
             .expect("inputs")
-            .release(owner, connection);
+            .release(owner, block_id, connection);
     }
 
     /// The sender one control client holds for a block.
@@ -261,7 +239,6 @@ pub async fn run(options: Options) -> Result<()> {
         backend,
         snapshot,
         tickets: Mutex::new(HashMap::new()),
-        blocks: Mutex::new(HashMap::new()),
         inputs: Mutex::new(InputSlots::default()),
         connections: AtomicU64::new(0),
         subscribers: Mutex::new(Vec::new()),
@@ -911,27 +888,18 @@ async fn block_method(
         }
         "resize" => {
             let (columns, rows) = dimensions(args)?;
-            inner.set_size(block_id, (columns, rows));
             inner
                 .backend
                 .resize(session_id, block_id, columns, rows)
                 .await?;
-            tracing::info!(
-                event = "block.resize",
-                block_id,
-                columns,
-                rows,
-                "size stored"
-            );
+            tracing::info!(event = "block.resize", block_id, columns, rows, "resized");
             Ok(json!({}))
         }
         other => {
-            let size = inner.reported_size(block_id);
-            let result = inner
+            inner
                 .backend
-                .block_method(session_id, block_id, other, args, size)
-                .await?;
-            Ok(result)
+                .block_method(session_id, block_id, other, args)
+                .await
         }
     }
 }
@@ -1250,12 +1218,12 @@ async fn data_connection(
         return;
     }
 
-    // A block no Rex client has sized keeps the daemon's own size, so opening
-    // a stream to read it never resizes the live PTY.
-    let size = inner.size(&ticket.block_id);
+    // Every attach uses the size the daemon reports for the session, so opening
+    // a stream to read a block never resizes the live PTY. A Rex client's own
+    // resize goes through `session.resize`, which changes that same size.
     let (source, announced) = match inner
         .backend
-        .open_data(&ticket.session_id, &ticket.block_id, size)
+        .open_data(&ticket.session_id, &ticket.block_id)
         .await
     {
         Ok(source) => source,
@@ -1375,7 +1343,7 @@ async fn data_connection(
                     }
                 }
             }
-            inner.release_input(&ticket.owner, connection);
+            inner.release_input(&ticket.owner, &ticket.block_id, connection);
         }
     }
 }
@@ -1813,13 +1781,13 @@ mod tests {
         slots.bind("client:a", 1, "block:b", older.clone());
         slots.bind("client:a", 2, "block:b", newer.clone());
 
-        slots.release("client:a", 1);
+        slots.release("client:a", "block:b", 1);
         assert!(
             slots.get("client:a", "block:b").is_some(),
             "the older connection must not clear the newer slot"
         );
 
-        slots.release("client:a", 2);
+        slots.release("client:a", "block:b", 2);
         assert!(
             slots.get("client:a", "block:b").is_none(),
             "the newest connection clears its own slot"
@@ -1827,6 +1795,36 @@ mod tests {
         assert!(
             slots.get("client:a", "block:other").is_none(),
             "a slot answers only its own block"
+        );
+    }
+
+    /// One client may watch two blocks at once: each block keeps its own sender,
+    /// so typing into one of them never goes through `session.input`.
+    #[test]
+    fn one_client_keeps_a_sender_for_every_block_it_watches() {
+        let (first, mut first_rx) = mpsc::channel::<Vec<u8>>(4);
+        let (second, mut second_rx) = mpsc::channel::<Vec<u8>>(4);
+        let mut slots = InputSlots::default();
+        slots.bind("client:a", 1, "block:one", first);
+        slots.bind("client:a", 2, "block:two", second);
+
+        slots
+            .get("client:a", "block:one")
+            .expect("the first block keeps its sender")
+            .try_send(b"one".to_vec())
+            .expect("send to the first block");
+        slots
+            .get("client:a", "block:two")
+            .expect("the second block has its own sender")
+            .try_send(b"two".to_vec())
+            .expect("send to the second block");
+        assert_eq!(first_rx.try_recv().expect("first block got one"), b"one");
+        assert_eq!(second_rx.try_recv().expect("second block got two"), b"two");
+
+        slots.release("client:a", "block:one", 1);
+        assert!(
+            slots.get("client:a", "block:two").is_some(),
+            "releasing one block keeps the other"
         );
     }
 }

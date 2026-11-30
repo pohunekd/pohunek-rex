@@ -71,7 +71,6 @@ impl Fake {
         block_id: &str,
         method: &str,
         args: &Value,
-        size: (u16, u16),
     ) -> RexResult<Value> {
         self.check_block(session_id, block_id)?;
         match method {
@@ -81,7 +80,7 @@ impl Fake {
             "process" => Ok(json!({ "child": Value::Null, "foreground": Value::Null })),
             "set_theme" => Ok(json!({})),
             "size" => {
-                let (columns, rows) = size;
+                let (columns, rows) = *self.size.lock().expect("fake size");
                 Ok(json!({
                     "columns": columns,
                     "rows": rows,
@@ -117,14 +116,13 @@ impl Fake {
         &self,
         session_id: &str,
         block_id: &str,
-        size: Option<(u16, u16)>,
     ) -> RexResult<(Source, Option<(u16, u16)>)> {
         self.check_block(session_id, block_id)?;
         Ok((
             Source::Script {
                 text: self.screen.clone(),
             },
-            size,
+            Some(*self.size.lock().expect("fake size")),
         ))
     }
 

@@ -18,6 +18,9 @@ use serde_json::{json, Value};
 
 use super::{Entry, Model, RexError, RexResult, Source, Window, TERMINAL_CREATOR};
 
+/// The size a block reports when the daemon cannot tell.
+const DEFAULT_SIZE: (u16, u16) = (80, 24);
+
 /// One Pohunek daemon, reached over its local socket.
 pub struct Pohunek {
     socket: PathBuf,
@@ -62,9 +65,11 @@ impl Pohunek {
     }
 
     fn client_options() -> ClientOptions {
-        // The origin markers are optional; the daemon still attributes the
-        // caller by its kernel-attested peer, which is what limits attach and
-        // input to the bridge's own Pohunek subtree.
+        // The origin markers are optional; the daemon attributes the caller by
+        // its kernel-attested peer. That peer limits attach and input to the
+        // bridge's own Pohunek subtree only while the bridge runs inside one, so
+        // a deployment must map a Rex client to Pohunek rights instead of
+        // relying on where the bridge sits (docs/spike-d.md, Recommendation 3).
         ClientOptions::default().with_origin_source(OriginSource::Omitted)
     }
 
@@ -177,8 +182,7 @@ impl Pohunek {
         session_id: &str,
         block_id: &str,
         method: &str,
-        args: &Value,
-        size: (u16, u16),
+        _args: &Value,
     ) -> RexResult<Value> {
         let block = self.block_session(session_id, block_id).await?;
         let pohunek_id = block.pohunek_id;
@@ -189,7 +193,7 @@ impl Pohunek {
             "process" => Ok(json!({ "child": Value::Null, "foreground": Value::Null })),
             "set_theme" => Ok(json!({})),
             "size" => {
-                let (columns, rows) = size;
+                let (columns, rows) = block.size.unwrap_or(DEFAULT_SIZE);
                 Ok(json!({
                     "columns": columns,
                     "rows": rows,
@@ -202,18 +206,6 @@ impl Pohunek {
             "format" => {
                 let text = self.format(session_id, block_id).await?;
                 Ok(json!({ "content": text }))
-            }
-            "write" => {
-                let data = args.get("data").and_then(Value::as_str).unwrap_or("");
-                let written = self
-                    .write_without_stream(session_id, block_id, data.as_bytes())
-                    .await?;
-                Ok(json!({ "bytes_written": written }))
-            }
-            "resize" => {
-                let (columns, rows) = dimensions(args)?;
-                self.resize(session_id, block_id, columns, rows).await?;
-                Ok(json!({}))
             }
             other => Err(RexError::method_not_found(&format!(
                 "{TERMINAL_CREATOR}.{other} ({pohunek_id})"
@@ -241,15 +233,14 @@ impl Pohunek {
         &self,
         session_id: &str,
         block_id: &str,
-        size: Option<(u16, u16)>,
     ) -> RexResult<(Source, Option<(u16, u16)>)> {
         let block = self.block_session(session_id, block_id).await?;
         let pohunek_id = block.pohunek_id;
-        // A client that has not sized the block keeps the session's current
-        // size: the daemon resizes the PTY to whatever the attach asks for, so
-        // a read-only capture must not ask for a smaller one.
-        let requested = size.or(block.size);
-        let dimensions = requested
+        // The daemon's own size, never a size some earlier Rex client asked for:
+        // attaching resizes the PTY (`attach_snapshot`), so a read-only capture
+        // must ask for what the session already has.
+        let announced = block.size;
+        let dimensions = announced
             .map(|(cols, rows)| TerminalDimensions::new(cols.max(1), rows.max(1)))
             .transpose()
             .map_err(|error| RexError::new("bad_request", error.to_string()))?;
@@ -284,7 +275,7 @@ impl Pohunek {
                 stream,
                 _control: Box::new(client),
             },
-            requested,
+            announced,
         ))
     }
 
@@ -392,23 +383,6 @@ impl Pohunek {
 /// A Pohunek session id as a Rex session id.
 pub fn rex_session_id(pohunek_id: &str) -> String {
     format!("session:{}", crate::ids::session_uuid(pohunek_id))
-}
-
-/// The `columns` and `rows` of a `resize` call, refused when out of range.
-fn dimensions(args: &Value) -> RexResult<(u16, u16)> {
-    let columns = args.get("columns").and_then(Value::as_u64).unwrap_or(0);
-    let rows = args.get("rows").and_then(Value::as_u64).unwrap_or(0);
-    let columns = u16::try_from(columns)
-        .map_err(|_| RexError::new("bad_request", "columns does not fit a terminal"))?;
-    let rows = u16::try_from(rows)
-        .map_err(|_| RexError::new("bad_request", "rows does not fit a terminal"))?;
-    if columns == 0 || rows == 0 {
-        return Err(RexError::new(
-            "bad_request",
-            format!("the terminal needs nonzero columns and rows, got {columns}x{rows}"),
-        ));
-    }
-    Ok((columns, rows))
 }
 
 /// The Pohunek id a Rex session id names.

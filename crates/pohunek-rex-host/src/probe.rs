@@ -8,7 +8,8 @@
 //!
 //! Nothing here is committed: the captured bytes stay in the scratch directory.
 
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
@@ -42,9 +43,10 @@ pub async fn run(
     let mut control = Control::connect(rex_socket, "rex.control.v1").await?;
     control.send(json!({ "type": "hello" })).await?;
     let welcome = control.wait_for_type("welcome").await?;
+    // The welcome carries a reconnect token, so only the size is logged.
     tracing::info!(
         event = "control.welcome",
-        frame = %welcome,
+        bytes = welcome.to_string().len(),
         "control channel welcomed"
     );
 
@@ -80,7 +82,11 @@ pub async fn run(
     let attached = control
         .request("session.attach", json!({ "session_id": session_id }))
         .await?;
-    tracing::info!(event = "probe.attach", frame = %attached, "attached");
+    tracing::info!(
+        event = "probe.attach",
+        bytes = attached.to_string().len(),
+        "attached"
+    );
 
     let view = control
         .request("session.view", json!({ "session_id": session_id }))
@@ -99,7 +105,11 @@ pub async fn run(
             }),
         )
         .await?;
-    tracing::info!(event = "probe.data_connect", frame = %connected, "ticket");
+    tracing::info!(
+        event = "probe.data_connect",
+        bytes = connected.to_string().len(),
+        "ticket"
+    );
     let ticket = decode_ticket(&connected)?;
 
     capture_data(
@@ -173,7 +183,7 @@ async fn capture_data(
     data.send(Message::Binary(hello.into())).await?;
 
     let welcome = data.next_binary("WELCOME").await?;
-    std::fs::write(out.join("data-welcome.bin"), &welcome)?;
+    write_bytes(&out.join("data-welcome.bin"), &welcome)?;
     tracing::info!(
         event = "data.welcome",
         bytes = welcome.len(),
@@ -182,7 +192,7 @@ async fn capture_data(
     );
 
     let first = data.next_binary("first frame").await?;
-    std::fs::write(out.join("data-first-frame.bin"), &first)?;
+    write_bytes(&out.join("data-first-frame.bin"), &first)?;
     let snapshot = Snapshot::parse(&first).context("first frame does not open with GHOSTSNP")?;
     let apc = Snapshot::first_rex1_apc(&first);
     let manifest = json!({
@@ -217,6 +227,8 @@ async fn capture_data(
     );
 
     // Keep the connection open briefly so live bytes, if any, land in the log.
+    // Terminal bytes are written to files, never to the log: the log records
+    // sizes only.
     let mut live = Vec::new();
     let mut quiet = 0;
     loop {
@@ -224,14 +236,14 @@ async fn capture_data(
             Ok(Some(Ok(Message::Binary(bytes)))) => {
                 quiet = 0;
                 let index = live.len();
-                std::fs::write(out.join(format!("data-live-{index:02}.bin")), &bytes)?;
+                write_bytes(&out.join(format!("data-live-{index:02}.bin")), &bytes)?;
                 live.push(json!({ "bytes": bytes.len(), "text": String::from_utf8_lossy(&bytes) }));
                 tracing::info!(event = "data.binary", bytes = bytes.len(), "live bytes")
             }
             Ok(Some(Ok(Message::Text(text)))) => {
-                tracing::info!(event = "data.text", frame = %text, "live text")
+                tracing::info!(event = "data.text", bytes = text.len(), "live text")
             }
-            Ok(Some(Ok(other))) => tracing::info!(event = "data.other", frame = %other),
+            Ok(Some(Ok(other))) => tracing::info!(event = "data.other", kind = %other),
             Ok(Some(Err(error))) => return Err(error).context("data channel failed"),
             Ok(None) => break,
             Err(_) => {
@@ -244,7 +256,7 @@ async fn capture_data(
     }
 
     if let Some(text) = write {
-        let written = control
+        let _written = control
             .request(
                 "block.method",
                 json!({
@@ -255,13 +267,17 @@ async fn capture_data(
                 }),
             )
             .await?;
-        tracing::info!(event = "probe.write", frame = %written, "typed into the block");
+        tracing::info!(
+            event = "probe.write",
+            bytes = text.len(),
+            "typed into the block"
+        );
         // Give the program time to answer, then keep what the stream sent.
         loop {
             match tokio::time::timeout(Duration::from_millis(1500), data.ws.next()).await {
                 Ok(Some(Ok(Message::Binary(bytes)))) => {
                     let index = live.len();
-                    std::fs::write(out.join(format!("data-live-{index:02}.bin")), &bytes)?;
+                    write_bytes(&out.join(format!("data-live-{index:02}.bin")), &bytes)?;
                     live.push(
                         json!({ "bytes": bytes.len(), "text": String::from_utf8_lossy(&bytes) }),
                     );
@@ -307,9 +323,23 @@ async fn fetch_http(rex_socket: &Path, path: &str, destination: &Path) -> Result
     Ok(())
 }
 
-fn write_json(path: &PathBuf, value: &Value) -> Result<()> {
-    std::fs::write(path, serde_json::to_vec_pretty(value)?)
-        .with_context(|| format!("failed to write {}", path.display()))
+/// Write a capture file 0600: it holds terminal bytes from someone's session.
+fn write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .open(path)
+        .with_context(|| format!("failed to create {}", path.display()))?;
+    std::io::Write::write_all(&mut file, bytes)
+        .with_context(|| format!("failed to write {}", path.display()))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("failed to set the mode of {}", path.display()))
+}
+
+fn write_json(path: &Path, value: &Value) -> Result<()> {
+    write_bytes(path, &serde_json::to_vec_pretty(value)?)
 }
 
 /// The control channel, with every frame logged.
@@ -352,7 +382,8 @@ impl Control {
             self.next_id += 1;
         }
         let text = frame.to_string();
-        tracing::info!(event = "control.out", frame = %text, "sent");
+        let method = frame.get("method").and_then(Value::as_str).unwrap_or("");
+        tracing::info!(event = "control.out", method, bytes = text.len(), "sent");
         self.ws
             .send(Message::Text(text.into()))
             .await
@@ -399,7 +430,18 @@ impl Control {
                 .context("control channel failed")?;
             match message {
                 Message::Text(text) => {
-                    tracing::info!(event = "control.in", frame = %text, "received");
+                    // A response can carry a ticket or a reconnect token, so the
+                    // log keeps the kind and the size only.
+                    let kind = serde_json::from_str::<Value>(&text)
+                        .ok()
+                        .and_then(|frame| {
+                            frame
+                                .get("type")
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
+                        })
+                        .unwrap_or_default();
+                    tracing::info!(event = "control.in", kind = %kind, bytes = text.len(), "received");
                     return serde_json::from_str(&text).context("control frame is not JSON");
                 }
                 Message::Binary(bytes) => {
@@ -461,10 +503,15 @@ impl Data {
                 }
                 Message::Binary(bytes) => return Ok(bytes.to_vec()),
                 Message::Text(text) => {
-                    tracing::info!(event = "data.text", what, frame = %text, "text on data")
+                    tracing::info!(
+                        event = "data.text",
+                        what,
+                        bytes = text.len(),
+                        "text on data"
+                    )
                 }
                 Message::Ping(_) | Message::Pong(_) => {}
-                other => tracing::info!(event = "data.other", what, frame = %other),
+                other => tracing::info!(event = "data.other", what, kind = %other),
             }
         }
     }
