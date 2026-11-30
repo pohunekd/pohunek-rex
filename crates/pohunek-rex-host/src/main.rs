@@ -1,0 +1,63 @@
+//! `pohunek-rex-host`: the D spike, Pohunek served to Rex as a host.
+//!
+//! Two subcommands. `probe` is a client for a real lab Rex server: it captures
+//! the control frames, the data handshake and the first terminal frame into a
+//! scratch directory, so the bridge is built against observed shapes instead of
+//! guesses. `serve` is the bridge itself: it answers the Rex host protocol on a
+//! Unix socket with a fixed fake session (G1) or with real Pohunek sessions
+//! (G2, G3).
+
+mod backend;
+mod bridge;
+mod cli;
+mod ghostsnap;
+mod help;
+mod ids;
+mod log;
+mod probe;
+
+use anyhow::Result;
+use clap::Parser;
+
+use crate::cli::{Cli, Command};
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.command {
+        Command::Probe {
+            rex_socket,
+            out,
+            session,
+            block,
+            write,
+        } => {
+            probe::run(
+                &rex_socket,
+                &out,
+                session.as_deref(),
+                block.as_deref(),
+                write.as_deref(),
+            )
+            .await
+        }
+        Command::Serve {
+            listen,
+            log_file,
+            pohunek_socket,
+            fake,
+            snapshot_file,
+            exec,
+        } => {
+            bridge::run(bridge::Options {
+                listen,
+                log_file,
+                pohunek_socket,
+                fake,
+                snapshot_file,
+                exec,
+            })
+            .await
+        }
+    }
+}
