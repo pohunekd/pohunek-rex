@@ -48,17 +48,40 @@ rex config reload
 | `pohunek_sessions` | Pohunek: Sessions | Lists every Pohunek session, blocked first, then working, then idle, newest first inside each group. Picking one attaches it in a Rex tab; picking the same one again focuses that tab instead of opening a second. |
 | `pohunek_tree` | Pohunek: Session Tree | Lists the sessions as the `spawned_by` tree, each child indented under its parent and marked with `›`, and naming how many sessions hang under it. Picking one attaches it in its root's tab. |
 | `pohunek_open_tree` | Pohunek: Open Tree | The same tree, but picking a session opens its root's tab and one window for every live session under that root, labelled `"<parent> › <child> [<short id>]"`. |
+| `pohunek_prompt` | Pohunek: Send Prompt | Asks for a prompt and sends it to the picked session, which is how an agent that waits for an answer gets one. The text reaches the CLI on stdin, never in argv. |
+| `pohunek_diff` | Pohunek: Diff | Splits this pane and shows the picked session's worktree diff through the configured `pager`. The pane stays open after the pager exits, so the output is still there. |
+| `pohunek_stop` | Pohunek: Stop Session | Asks `Stop <name>?` and then stops the session in the background, because a stop may take many minutes. The outcome is one JSON line in `<log_dir>/stop.jsonl`. |
+| `pohunek_rename` | Pohunek: Rename Session | Asks for a new name, starting from the current one, and renames the session. |
+| `pohunek_next_blocked` | Pohunek: Next Blocked | Opens the newest session whose activity is `blocked`, which is the one waiting for you. With none blocked it does nothing. |
 | `pohunek_new` | Pohunek: New Session | Asks for a runtime, a project, a branch and a name, then opens a tab that starts the session and attaches to it. |
 | `pohunek_doctor` | Pohunek: Doctor | Shows the checks of `pohunek-rex doctor`. |
 
-`mode_key` enters a one shot `pohunek` mode: `s` opens the sessions picker,
-`t` the tree, `o` opens a whole tree, `n` starts a new session and `d` the
-doctor. Every picker is also in the command palette, and the session actions
-take an optional `session_id`, so they can run without a person:
+`mode_key` enters a one shot `pohunek` mode:
+
+| Key | Action |
+| --- | --- |
+| `s` | `pohunek_sessions` |
+| `t` | `pohunek_tree` |
+| `o` | `pohunek_open_tree` |
+| `n` | `pohunek_new` |
+| `p` | `pohunek_prompt` |
+| `d` | `pohunek_diff` |
+| `x` | `pohunek_stop` |
+| `r` | `pohunek_rename` |
+| `b` | `pohunek_next_blocked` |
+| `h` | `pohunek_doctor` (the plan gives `d` to the diff, so the checks live on `h`) |
+
+Every action is also in the command palette, and the session actions take an
+optional `session_id`, so they can run without a person:
 
 ```sh
-rex do ~/.config/rex/init.lua --action pohunek_sessions session_id=s-01M8NYQM0MYPR3BXMZ4FRBBZH8
+rex do ~/.config/rex/init.lua --action pohunek_prompt session_id=s-01M8NYQM0MYPR3BXMZ4FRBBZH8 text='carry on'
 ```
+
+`pohunek_stop` appends one line per stop to `<log_dir>/stop.jsonl`, such as
+`{"ts": 1796123456, "id": "s-01M8...", "ok": true}` or the same line with `err`
+in place of `ok`. `ts` is seconds since the Unix epoch, and the directory is
+created when it is missing.
 
 A new session asks for its prompt **inside the new tab**, not in the palette:
 type the text, then `Ctrl-D` on an empty line, and `Ctrl-D` alone to start
@@ -118,10 +141,12 @@ that `POHUNEK_SESSION_ID` is absent, and that `pohunek session list` answers.
 
 The other commands are `sessions`, `tree`, `runtimes` and `projects`, which print
 the picker payloads, `open <session-id>`, which reads `{"rex_sessions": ...}`
-on stdin and prints the ops the Lua module applies for one session, and
-`open-tree <session-id>`, which prints the ops for that session's root and every
-live session under it. These print one JSON object on stdout and exit 0; a
-failure prints one line on stderr and exits 1.
+on stdin and prints the ops the Lua module applies for one session,
+`open-tree <session-id>` and `next-blocked`, which print the ops for a whole
+subtree and for the newest blocked session, and the one-shot commands
+`send-prompt`, `diff`, `stop` and `rename`, which act on one session. These
+print one JSON object on stdout and exit 0; a failure prints one line on stderr
+and exits 1.
 
 If a tab shows `pohunek: command not found`, the Rex server cannot see `pohunek`
 on its PATH. If a tab closes at once, `pohunek attach` exited: run it by hand
