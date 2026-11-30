@@ -54,7 +54,6 @@ impl Fake {
         Ok(Model {
             id: self.session_id.clone(),
             label: LABEL.to_string(),
-            revision: 1,
             active_window: self.window_id.clone(),
             windows: vec![Window {
                 id: self.window_id.clone(),
@@ -114,11 +113,23 @@ impl Fake {
         Ok(json!({ "blocks": [{ "block_id": self.block_id }] }))
     }
 
-    pub fn open_data(&self, session_id: &str, block_id: &str) -> RexResult<Source> {
+    pub fn open_data(
+        &self,
+        session_id: &str,
+        block_id: &str,
+        size: Option<(u16, u16)>,
+    ) -> RexResult<(Source, Option<(u16, u16)>)> {
         self.check_block(session_id, block_id)?;
-        Ok(Source::Script {
-            text: self.screen.clone(),
-        })
+        Ok((
+            Source::Script {
+                text: self.screen.clone(),
+            },
+            size,
+        ))
+    }
+
+    pub fn ensure_block(&self, session_id: &str, block_id: &str) -> RexResult<()> {
+        self.check_block(session_id, block_id)
     }
 
     pub fn write_without_stream(

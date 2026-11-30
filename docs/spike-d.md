@@ -132,24 +132,31 @@ daemon:
   `process` a null child and foreground: the bridge does not map Pohunek's
   activity or process data yet.
 
-Evidence (`logs/g2-check.log`, `g2.jsonl`, `capture-g2/`), with the probe
-session `s-01M8P90N5JHYK4AZ4TX3GAGK0G` (`rex-d-probe-1`, shell runtime, a child
-of the spike's own session, so it appears as a window of that root):
+Evidence (`logs/g2-check.log`, `g2.jsonl`, `capture-g2/`), with a probe
+session the check created itself (`rex-d-probe-1`, shell runtime, a child of
+the spike's own session, so it appears as a window of that root):
 
 - `rex ls --json` lists 9 Pohunek roots, labelled `"<name> [<short id>]"`, for
-  example `pohunek:manager [s-01M8NKXRNF]` and
-  `pohunekd/pohunek-rex#9 implement rex d [s-01M8P2ERQ1]`.
+  example `pohunek:manager [<short id>]` and
+  `pohunekd/pohunek-rex#9 implement rex d [<short id>]`.
 - `session.view` of that root lists the root plus its live descendants as
   windows, including `pohunekd/pohunek-rex#9 implement rex d › rex-d-probe-1`.
 - `rex capture -b <block of that window>` shows the probe's real shell screen,
   prompt and all.
-- The probe opened the data channel, received the snapshot, the `resize` APC
-  and the daemon's repaint, and then typed `echo rex-d-probe-typed\r` through
-  `block.method` `write`. The stream carried the echo as it was typed, and the
-  next `rex capture` shows `rex-d-probe-typed` on the probe's screen.
+- A read-only data connection (`data.connect`, HELLO, no typing) leaves the
+  session at its own size: `pohunek session list` reports the same `cols` and
+  `rows` before and after, because the bridge asks for the size the daemon
+  already has until a Rex client sizes the block itself.
+- The probe then opened another data connection, received the snapshot, the
+  `resize` APC and the daemon's repaint, and typed `echo rex-d-probe-typed\r`
+  through `block.method` `write`. That write used the input slot of that
+  client's own data connection (`g2.jsonl` has one `data.input` line), not the
+  `session.input` fallback. The stream carried the echo as it was typed, and
+  the next `rex capture` shows `rex-d-probe-typed` on the probe's screen.
 - `rex block call -b <block> resize '{"columns":111,"rows":41}'` returned `{}`
   and `pohunek session list --json` then reports the probe session as
-  `cols: 111, rows: 41`.
+  `cols: 111, rows: 41`. A resize to `70000` columns is refused with
+  `bad_request` instead of being truncated.
 - Block methods the Rex client called in G2 (`g2.jsonl`): `format` (3),
   `resize` (1), `write` (1). Control methods: `session.attach` (13),
   `target.resolve` (12), `session.view` (9), `block.method` (5),
@@ -173,8 +180,11 @@ Two protocol facts worth keeping:
 The bridge subscribes to the daemon's events. On `session_created`,
 `session_removed`, `session_updated` and `session_stopped` it raises a revision
 and sends one `session_view_changed` per Rex session to every connected control
-client. The revision is persisted in a file next to the log
-(`<log-file dir>/revision`) and continues after a bridge restart.
+client. `session.view` and `session.bootstrap` report that same revision, so a
+view never looks older than the last event a client saw. It is persisted in a
+file next to the log (`<log-file dir>/revision`) and continues after a bridge
+restart; a file the bridge cannot parse stops it instead of restarting the tree
+at revision zero.
 
 Event shape the client receives:
 
@@ -187,14 +197,14 @@ Event shape the client receives:
 
 Evidence (`logs/g3-check.log`, `g3.jsonl`, `capture-g3/events.jsonl`): a
 `rex -S unix://<bridge> events -s <session> --json` client was connected while
-one `rex-d-probe-2` shell session was created and then stopped by exact id. It
-received `session_view_changed` for revisions 18 (the create), 19 (the stop)
-and 20 (an update), 27 events in all, and the bridge logged a fourth emission
-(revision 21) after the watcher had reached its 25 s limit. The daemon events
-behind them were `session_created`, `session_updated`, `session_stopped`,
-`agent_state` and `background_state`; only the tree ones raise the revision.
-The state file went from 17 (end of the G2 run) to 21, so the revision is
-monotonic across bridge restarts.
+one shell session the check created itself (`rex-d-probe-2`) was created and
+then stopped by exact id. It received `session_view_changed` for revision 39
+(the create) and 40 (the stop), and a `session.view` taken afterwards reported
+revision 40, the same counter. The daemon events behind them were
+`session_created`, `session_updated`, `session_stopped`, `agent_state` and
+`background_state`; only the tree ones raise the revision. The state file went
+from 37 (end of the G2 re-check) to 40, so the revision is monotonic across
+bridge restarts.
 
 ## What was not proven
 
@@ -213,11 +223,11 @@ monotonic across bridge restarts.
 - **`session_updated` volume.** Every Pohunek event raises the revision and
   fans out one event per Rex session. That is fine for 9 sessions; it is not a
   scalable design (see risks).
-- **Rights.** The bridge ran inside a Pohunek session's process tree, so
-  `session.attach` and `session.resize` are limited to the caller's own
-  `spawned_by` descendants. That is exactly what the spike needed (it only
-  touched its own probes), but a real deployment must run the Rex server and
-  the bridge outside every session, as the plan's risk list says.
+- **Rights and admission.** The bridge answers on a 0600 Unix socket and checks
+  nothing else, so every process of the same user - including every agent
+  session on the host - acts with the bridge's one Pohunek identity. The
+  bridge advertises no `admission` for its listener and does not have one
+  (see the confused-deputy risk below).
 
 ## Risks
 
@@ -232,6 +242,8 @@ monotonic across bridge restarts.
 | Attach rights | Attaching a session outside the bridge's own subtree is refused with `runtime/session_right_denied` | Run the bridge outside every session, and keep the doctor check the plan already has |
 | Input fallback | Without an open data connection, `write` falls back to `session.input`, which applies agent submit framing | Keep a data connection open per visible block, as Rex does |
 | Agent status not bridged | `program_status` returns no records, and Pohunek's `activity`/OSC 7501 data never reaches Rex, so an agent's blocked state would not show in the Rex UI | Map `activity` and the `agent_state` events to `program_status` records in phase 2 |
+| Confused deputy | The bridge is a proxy with one Pohunek identity behind a 0600 socket, so any process of the same user - an agent session included - reaches every Pohunek session the bridge can reach, above all its own `spawned_by` subtree. Moving the bridge out of the session tree widens that reach, it does not narrow it | Map each Rex client to a Pohunek caller in phase 2 (per-client credentials or a per-client socket) and keep the bridge's own reach as small as the deployment allows |
+| List cost | Every backend call reads the full `session.list`, so one `target.resolve` costs one read per root and `block_session` reads it once more (the N+1 pattern the review accepted) | Cache one list per request before phase 2 |
 
 ## Recommendation
 
@@ -247,8 +259,11 @@ Conditions for phase 2:
 2. Decide the GHOSTSNP question. Replaying a captured blank snapshot plus the
    daemon's repaint is the cheap path and it worked here; an encoder is the
    robust path and needs its own budget.
-3. Run the bridge and the Rex server outside every Pohunek session, with a
-   login service, so the rights rules do not apply.
+3. Map a Rex client's identity to Pohunek rights before the bridge leaves this
+   host. Today every same-uid process - an agent session included - is the
+   bridge and inherits its access; running the bridge outside every Pohunek
+   session makes that reach wider, not narrower, so the mapping is a phase-2
+   precondition, not a deployment detail.
 4. Treat the Pohunek pin as a build-time dependency with an upgrade procedure,
    not as a stable API.
 5. Keep the bridge's ID derivation and its revision state file as documented
@@ -273,10 +288,10 @@ $BIN serve --listen $D/run/bridge.sock --log-file $D/logs/g1.jsonl --fake \
     --snapshot-file $D/capture-probe/snapshot.bin \
     -- bash $D/scripts/g1-check.sh $D/run/bridge.sock $D/capture-g1 $BIN
 
-# 3. G2, real Pohunek sessions (only rex-d-probe-* sessions are touched)
+# 3. G2, real Pohunek sessions (only the rex-d-probe-* sessions it creates)
 $BIN serve --listen $D/run/bridge.sock --log-file $D/logs/g2.jsonl \
     --snapshot-file $D/capture-probe/snapshot.bin \
-    -- bash $D/scripts/g2-check.sh $D/run/bridge.sock $D/capture-g2 $BIN rex-d-probe-1
+    -- bash $D/scripts/g2-r2-check.sh $D/run/bridge.sock $D/capture-g2 $BIN rex-d-probe-3
 
 # 4. G3, live tree
 $BIN serve --listen $D/run/bridge.sock --log-file $D/logs/g3.jsonl \

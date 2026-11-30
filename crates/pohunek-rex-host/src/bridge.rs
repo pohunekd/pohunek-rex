@@ -2,12 +2,13 @@
 //!
 //! One Unix socket, four HTTP paths (`/api/control`, `/api/data`, `/api/help`,
 //! `/llms.txt`). Every control request and response is written to the JSON
-//! lines log with its method, id and error code; terminal payload bytes never
-//! are.
+//! lines log with its method, id, size and error code; terminal payload bytes
+//! never are.
 
 use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -64,9 +65,18 @@ pub struct Options {
 pub struct Inner {
     backend: Backend,
     snapshot: Vec<u8>,
+    /// Data tickets, valid until `issued + TICKET_TTL`.
     tickets: Mutex<HashMap<[u8; 16], Ticket>>,
-    blocks: Mutex<HashMap<String, BlockLive>>,
+    /// The size a Rex client asked for, per block. `None` until a client sizes
+    /// the block: the daemon's own size is the truth until then.
+    blocks: Mutex<HashMap<String, (u16, u16)>>,
+    /// One input sender per data connection, keyed by the control client that
+    /// minted its ticket. A connection clears only its own entry.
+    inputs: Mutex<InputSlots>,
+    connections: AtomicU64,
     subscribers: Mutex<Vec<mpsc::Sender<Value>>>,
+    /// The revision of the tree, shared by `session.view` and the
+    /// `session_view_changed` events and kept across a restart.
     revision: Mutex<u64>,
     revision_file: Option<PathBuf>,
     host_id: String,
@@ -80,48 +90,136 @@ struct Ticket {
     block_id: String,
     subprotocol: String,
     issued: Instant,
+    /// The control client that minted the ticket, so only that client's own
+    /// data connection can receive its input.
+    owner: String,
 }
 
-struct BlockLive {
-    size: (u16, u16),
-    input: Option<mpsc::Sender<Vec<u8>>>,
+/// The input sender of one open data connection.
+struct InputSlot {
+    connection: u64,
+    block_id: String,
+    sender: mpsc::Sender<Vec<u8>>,
 }
 
-impl Inner {
-    fn size(&self, block_id: &str) -> (u16, u16) {
-        self.blocks
-            .lock()
-            .expect("blocks")
-            .get(block_id)
-            .map(|block| block.size)
-            .unwrap_or(DEFAULT_SIZE)
+/// Which data connection of which control client may type into which block.
+#[derive(Default)]
+struct InputSlots {
+    slots: HashMap<String, InputSlot>,
+}
+
+impl InputSlots {
+    fn bind(
+        &mut self,
+        owner: &str,
+        connection: u64,
+        block_id: &str,
+        sender: mpsc::Sender<Vec<u8>>,
+    ) {
+        self.slots.insert(
+            owner.to_string(),
+            InputSlot {
+                connection,
+                block_id: block_id.to_string(),
+                sender,
+            },
+        );
     }
 
-    fn set_size(&self, block_id: &str, size: (u16, u16)) {
-        let mut blocks = self.blocks.lock().expect("blocks");
-        blocks
-            .entry(block_id.to_string())
-            .or_insert(BlockLive { size, input: None });
-        if let Some(block) = blocks.get_mut(block_id) {
-            block.size = size;
+    /// Drop the entry of one data connection, and only while it is still that
+    /// connection's entry: a client that opened a second connection keeps it.
+    fn release(&mut self, owner: &str, connection: u64) {
+        if self
+            .slots
+            .get(owner)
+            .is_some_and(|slot| slot.connection == connection)
+        {
+            self.slots.remove(owner);
         }
     }
 
-    fn set_input(&self, block_id: &str, input: Option<mpsc::Sender<Vec<u8>>>) {
-        let mut blocks = self.blocks.lock().expect("blocks");
-        let block = blocks.entry(block_id.to_string()).or_insert(BlockLive {
-            size: DEFAULT_SIZE,
-            input: None,
-        });
-        block.input = input;
+    fn get(&self, owner: &str, block_id: &str) -> Option<mpsc::Sender<Vec<u8>>> {
+        self.slots
+            .get(owner)
+            .filter(|slot| slot.block_id == block_id)
+            .map(|slot| slot.sender.clone())
+    }
+}
+
+impl Inner {
+    /// The size a Rex client asked for, or `None` before any client sized it.
+    fn size(&self, block_id: &str) -> Option<(u16, u16)> {
+        self.blocks.lock().expect("blocks").get(block_id).copied()
     }
 
-    fn input(&self, block_id: &str) -> Option<mpsc::Sender<Vec<u8>>> {
+    /// The size to report to a client that asks: the requested one, or the
+    /// default the bridge reports before a client sizes the block.
+    fn reported_size(&self, block_id: &str) -> (u16, u16) {
+        self.size(block_id).unwrap_or(DEFAULT_SIZE)
+    }
+
+    fn set_size(&self, block_id: &str, size: (u16, u16)) {
         self.blocks
             .lock()
             .expect("blocks")
-            .get(block_id)
-            .and_then(|block| block.input.clone())
+            .insert(block_id.to_string(), size);
+    }
+
+    fn next_connection(&self) -> u64 {
+        self.connections.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// Register the input sender of one data connection.
+    fn bind_input(
+        &self,
+        owner: &str,
+        connection: u64,
+        block_id: &str,
+        sender: mpsc::Sender<Vec<u8>>,
+    ) {
+        self.inputs
+            .lock()
+            .expect("inputs")
+            .bind(owner, connection, block_id, sender);
+    }
+
+    /// Drop the entry of one data connection, and only that entry: a later
+    /// connection of the same client keeps its own sender.
+    fn release_input(&self, owner: &str, connection: u64) {
+        self.inputs
+            .lock()
+            .expect("inputs")
+            .release(owner, connection);
+    }
+
+    /// The sender one control client holds for a block.
+    fn input(&self, owner: &str, block_id: &str) -> Option<mpsc::Sender<Vec<u8>>> {
+        self.inputs.lock().expect("inputs").get(owner, block_id)
+    }
+
+    /// Mint a ticket, dropping the expired ones first so an unused
+    /// `data.connect` does not grow the map forever.
+    fn issue_ticket(&self, ticket: Ticket) -> Result<[u8; 16]> {
+        let mut tickets = self.tickets.lock().expect("tickets");
+        tickets.retain(|_, other| other.issued.elapsed() < TICKET_TTL);
+        let mut key = [0u8; 16];
+        for _ in 0..8 {
+            random_into(&mut key)?;
+            if let std::collections::hash_map::Entry::Vacant(slot) = tickets.entry(key) {
+                slot.insert(ticket);
+                return Ok(key);
+            }
+        }
+        bail!("could not mint a unique data ticket")
+    }
+
+    /// Redeem a ticket: remove it and check its age and subprotocol.
+    fn redeem_ticket(&self, key: &[u8; 16]) -> Option<Ticket> {
+        let ticket = self.tickets.lock().expect("tickets").remove(key)?;
+        if ticket.issued.elapsed() >= TICKET_TTL {
+            return None;
+        }
+        Some(ticket)
     }
 
     /// The next revision, kept across a bridge restart in a state file.
@@ -130,7 +228,14 @@ impl Inner {
         *revision += 1;
         let value = *revision;
         if let Some(path) = &self.revision_file {
-            let _ = std::fs::write(path, value.to_string());
+            if let Err(error) = write_revision(path, value) {
+                tracing::error!(
+                    event = "bridge.revision_write_failed",
+                    path = %path.display(),
+                    error = %error,
+                    "the revision cannot be kept across a restart"
+                );
+            }
         }
         value
     }
@@ -142,10 +247,7 @@ pub async fn run(options: Options) -> Result<()> {
 
     let snapshot = load_snapshot(options.snapshot_file.as_deref())?;
     let revision_file = options.log_file.with_file_name("revision");
-    let revision = std::fs::read_to_string(&revision_file)
-        .ok()
-        .and_then(|text| text.trim().parse::<u64>().ok())
-        .unwrap_or(0);
+    let revision = read_revision(&revision_file)?;
 
     let backend = if options.fake() {
         Backend::Fake(fake::Fake::new(fake::SCREEN))
@@ -160,6 +262,8 @@ pub async fn run(options: Options) -> Result<()> {
         snapshot,
         tickets: Mutex::new(HashMap::new()),
         blocks: Mutex::new(HashMap::new()),
+        inputs: Mutex::new(InputSlots::default()),
+        connections: AtomicU64::new(0),
         subscribers: Mutex::new(Vec::new()),
         revision: Mutex::new(revision),
         revision_file: Some(revision_file),
@@ -199,6 +303,11 @@ impl Options {
 }
 
 /// Bind the socket, replacing a stale one owned by this user.
+///
+/// The socket is bound and given its mode inside a private staging directory
+/// and only then moved into place, so the path a client can reach never carries
+/// the umask mode for even a moment. An existing socket is probed with a
+/// connection first: a live bridge is never evicted.
 fn bind(path: &Path) -> Result<UnixListener> {
     if let Ok(metadata) = std::fs::metadata(path) {
         if !metadata.file_type().is_socket() {
@@ -214,14 +323,46 @@ fn bind(path: &Path) -> Result<UnixListener> {
                 metadata.uid()
             );
         }
+        match std::os::unix::net::UnixStream::connect(path) {
+            Ok(_) => bail!(
+                "{} already has a listening bridge; stop it first",
+                path.display()
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                bail!("{} cannot be probed: {error}", path.display());
+            }
+        }
         std::fs::remove_file(path)
             .with_context(|| format!("failed to remove the stale socket {}", path.display()))?;
     }
-    let listener =
-        UnixListener::bind(path).with_context(|| format!("failed to bind {}", path.display()))?;
-    std::fs::set_permissions(path, PermissionsExt::from_mode(0o600))
-        .with_context(|| format!("failed to set the mode of {}", path.display()))?;
-    Ok(listener)
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    let name = path
+        .file_name()
+        .context("the listen path has no file name")?
+        .to_os_string();
+    let staging = parent.join(format!(".{}.{}", name.to_string_lossy(), random_hex(8)));
+    std::fs::create_dir(&staging)
+        .with_context(|| format!("failed to create {}", staging.display()))?;
+    std::fs::set_permissions(&staging, PermissionsExt::from_mode(0o700))
+        .with_context(|| format!("failed to set the mode of {}", staging.display()))?;
+    let staged = staging.join(&name);
+    let result = (|| -> Result<UnixListener> {
+        let listener = UnixListener::bind(&staged)
+            .with_context(|| format!("failed to bind {}", staged.display()))?;
+        std::fs::set_permissions(&staged, PermissionsExt::from_mode(0o600))
+            .with_context(|| format!("failed to set the mode of {}", staged.display()))?;
+        std::fs::rename(&staged, path).with_context(|| {
+            format!("failed to move {} to {}", staged.display(), path.display())
+        })?;
+        Ok(listener)
+    })();
+    let _ = std::fs::remove_dir_all(&staging);
+    result
 }
 
 async fn accept_loop(inner: Arc<Inner>, listener: UnixListener) -> Result<()> {
@@ -420,16 +561,24 @@ async fn control_connection(
         return;
     };
     if hello.get("type").and_then(Value::as_str) != Some("hello") {
-        tracing::info!(event = "control.first_frame", frame = %hello, "not a hello");
+        let kind = hello
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        tracing::info!(event = "control.first_frame", kind = %kind, "not a hello");
         let _ = close(&mut sink, 1002, "protocol error").await;
         return;
     }
     let api_revision = hello.get("api_revision").and_then(Value::as_u64);
-    let client_info = hello.get("client").cloned().unwrap_or(Value::Null);
+    let client_fields = hello
+        .get("client")
+        .and_then(Value::as_object)
+        .map(|client| client.len())
+        .unwrap_or(0);
     tracing::info!(
         event = "control.hello",
         api_revision,
-        client = %client_info,
+        client_fields,
         "hello"
     );
 
@@ -490,7 +639,11 @@ async fn control_connection(
                     }
                 };
                 if frame.get("type").and_then(Value::as_str) != Some("request") {
-                    tracing::info!(event = "control.skipped", frame = %frame, "not a request");
+                    let kind = frame
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown");
+                    tracing::info!(event = "control.skipped", kind = %kind, "not a request");
                     continue;
                 }
                 let id = frame.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
@@ -502,9 +655,17 @@ async fn control_connection(
                     }
                 };
                 let payload = frame.get("payload").cloned().unwrap_or(Value::Null);
-                let payload_text = payload.to_string();
-                tracing::info!(event = "control.request", id = %id, method = %method, payload = %payload_text, "request");
+                // The payload can carry typed keyboard input, so only its size
+                // is logged, never its bytes.
+                tracing::info!(
+                    event = "control.request",
+                    id = %id,
+                    method = %method,
+                    payload_bytes = payload.to_string().len(),
+                    "request"
+                );
                 let result = handle_request(&inner, &mut conn, &method, &payload).await;
+                conn.seq += 1;
                 let response = match result {
                     Ok(payload) => {
                         tracing::info!(event = "control.response", id = %id, method = %method, ok = true, "response");
@@ -609,7 +770,8 @@ async fn handle_request(
         "session.view" => {
             let session_id = string_field(payload, "session_id")?;
             let model = inner.backend.model(session_id).await?;
-            Ok(view_json(&model))
+            let revision = inner.next_revision();
+            Ok(view_json(&model, revision))
         }
         "session.list_blocks" => {
             let session_id = string_field(payload, "session_id")?;
@@ -674,7 +836,8 @@ async fn bootstrap(inner: &Arc<Inner>, conn: &mut Conn, payload: &Value) -> RexR
         }
         let model = inner.backend.model(&entry.id).await?;
         conn.attached.insert(entry.id.clone());
-        let view = view_json(&model);
+        let revision = inner.next_revision();
+        let view = view_json(&model, revision);
         let item = json!({
             "session": { "session_id": entry.id, "label": entry.label },
             "view": view,
@@ -704,9 +867,10 @@ async fn attach(inner: &Arc<Inner>, conn: &mut Conn, payload: &Value) -> RexResu
     let session_id = string_field(payload, "session_id")?.to_string();
     let model = inner.backend.model(&session_id).await?;
     conn.attached.insert(session_id);
+    let revision = inner.next_revision();
     Ok(json!({
         "client_id": conn.client_id,
-        "view": view_json(&model),
+        "view": view_json(&model, revision),
     }))
 }
 
@@ -718,19 +882,21 @@ async fn block_method(
     method: &str,
     args: &Value,
 ) -> RexResult<Value> {
-    let _ = conn;
     tracing::info!(
         event = "block.method",
+        id = %conn.client_id,
         session_id,
         block_id,
         method,
         args_bytes = args.to_string().len(),
         "block method"
     );
+    require_attach(conn, session_id)?;
+    inner.backend.ensure_block(session_id, block_id).await?;
     match method {
         "write" => {
             let data = args.get("data").and_then(Value::as_str).unwrap_or("");
-            if let Some(input) = inner.input(block_id) {
+            if let Some(input) = inner.input(&conn.client_id, block_id) {
                 input
                     .send(data.as_bytes().to_vec())
                     .await
@@ -744,9 +910,8 @@ async fn block_method(
             Ok(json!({ "bytes_written": written }))
         }
         "resize" => {
-            let columns = args.get("columns").and_then(Value::as_u64).unwrap_or(0) as u16;
-            let rows = args.get("rows").and_then(Value::as_u64).unwrap_or(0) as u16;
-            inner.set_size(block_id, (columns.max(1), rows.max(1)));
+            let (columns, rows) = dimensions(args)?;
+            inner.set_size(block_id, (columns, rows));
             inner
                 .backend
                 .resize(session_id, block_id, columns, rows)
@@ -761,7 +926,7 @@ async fn block_method(
             Ok(json!({}))
         }
         other => {
-            let size = inner.size(block_id);
+            let size = inner.reported_size(block_id);
             let result = inner
                 .backend
                 .block_method(session_id, block_id, other, args, size)
@@ -769,6 +934,34 @@ async fn block_method(
             Ok(result)
         }
     }
+}
+
+/// A block method needs the connection to have attached the block's session.
+fn require_attach(conn: &Conn, session_id: &str) -> RexResult<()> {
+    if conn.attached.contains(session_id) {
+        return Ok(());
+    }
+    Err(RexError::new(
+        "conflict",
+        format!("this client is not attached to {session_id}"),
+    ))
+}
+
+/// The `columns` and `rows` of a `resize` call, refused when out of range.
+fn dimensions(args: &Value) -> RexResult<(u16, u16)> {
+    let columns = args.get("columns").and_then(Value::as_u64).unwrap_or(0);
+    let rows = args.get("rows").and_then(Value::as_u64).unwrap_or(0);
+    let columns = u16::try_from(columns)
+        .map_err(|_| RexError::new("bad_request", "columns does not fit a terminal"))?;
+    let rows = u16::try_from(rows)
+        .map_err(|_| RexError::new("bad_request", "rows does not fit a terminal"))?;
+    if columns == 0 || rows == 0 {
+        return Err(RexError::new(
+            "bad_request",
+            format!("the terminal needs nonzero columns and rows, got {columns}x{rows}"),
+        ));
+    }
+    Ok((columns, rows))
 }
 
 async fn own_block(inner: &Arc<Inner>, conn: &mut Conn, payload: &Value) -> RexResult<Value> {
@@ -987,10 +1180,10 @@ async fn data_connect(inner: &Arc<Inner>, conn: &mut Conn, payload: &Value) -> R
     if !conn.attached.contains(&session_id) {
         return Err(RexError::new(
             "conflict",
-            format!("not attached to {session_id}"),
+            format!("this client is not attached to {session_id}"),
         ));
     }
-    inner.backend.model(&session_id).await?;
+    inner.backend.ensure_block(&session_id, &block_id).await?;
     let subprotocol = payload
         .get("subprotocol")
         .and_then(Value::as_str)
@@ -1002,19 +1195,16 @@ async fn data_connect(inner: &Arc<Inner>, conn: &mut Conn, payload: &Value) -> R
             format!("the bridge does not speak {subprotocol}"),
         ));
     }
-    let mut ticket = [0u8; 16];
-    random_into(&mut ticket).map_err(|error| RexError::new("internal", error.to_string()))?;
-    inner.tickets.lock().expect("tickets").insert(
-        ticket,
-        Ticket {
-            session_id,
-            block_id,
-            subprotocol,
-            issued: Instant::now(),
-        },
-    );
+    let key = inner.issue_ticket(Ticket {
+        session_id,
+        block_id,
+        subprotocol,
+        issued: Instant::now(),
+        owner: conn.client_id.clone(),
+    });
+    let key = key.map_err(|error| RexError::new("internal", error.to_string()))?;
     Ok(json!({
-        "ticket": base64url(&ticket),
+        "ticket": base64url(&key),
         "expires_in_ms": TICKET_TTL.as_millis() as u64,
     }))
 }
@@ -1040,10 +1230,9 @@ async fn data_connection(
     }
     let mut key = [0u8; 16];
     key.copy_from_slice(&hello[1..17]);
-    let ticket = inner.tickets.lock().expect("tickets").remove(&key);
-    let ticket = match ticket {
-        Some(ticket) if ticket.issued.elapsed() < TICKET_TTL => ticket,
-        _ => {
+    let ticket = match inner.redeem_ticket(&key) {
+        Some(ticket) => ticket,
+        None => {
             tracing::info!(event = "data.reject", reason = "bad_ticket", "REJECT");
             let _ = reject(&mut sink, 0x01).await;
             return;
@@ -1061,8 +1250,10 @@ async fn data_connection(
         return;
     }
 
+    // A block no Rex client has sized keeps the daemon's own size, so opening
+    // a stream to read it never resizes the live PTY.
     let size = inner.size(&ticket.block_id);
-    let source = match inner
+    let (source, announced) = match inner
         .backend
         .open_data(&ticket.session_id, &ticket.block_id, size)
         .await
@@ -1110,7 +1301,7 @@ async fn data_connection(
     {
         return;
     }
-    let (cols, rows) = size;
+    let (cols, rows) = announced.unwrap_or(DEFAULT_SIZE);
     let resize = resize_apc(nonce, cols, rows);
     if sink.send(Message::Binary(resize.into())).await.is_err() {
         return;
@@ -1145,7 +1336,8 @@ async fn data_connection(
             _control,
         } => {
             let (input_tx, mut input_rx) = mpsc::channel::<Vec<u8>>(64);
-            inner.set_input(&ticket.block_id, Some(input_tx));
+            let connection = inner.next_connection();
+            inner.bind_input(&ticket.owner, connection, &ticket.block_id, input_tx);
             let mut buffer = vec![0u8; 32 * 1024];
             loop {
                 tokio::select! {
@@ -1183,7 +1375,7 @@ async fn data_connection(
                     }
                 }
             }
-            inner.set_input(&ticket.block_id, None);
+            inner.release_input(&ticket.owner, connection);
         }
     }
 }
@@ -1233,7 +1425,7 @@ fn sessions_json(sessions: &[crate::backend::Entry]) -> Vec<Value> {
 }
 
 /// One session's view.
-fn view_json(model: &Model) -> Value {
+fn view_json(model: &Model, revision: u64) -> Value {
     let windows = model
         .windows
         .iter()
@@ -1258,7 +1450,7 @@ fn view_json(model: &Model) -> Value {
         })
         .collect::<Vec<_>>();
     json!({
-        "revision": model.revision,
+        "revision": revision,
         "session_id": model.id,
         "label": model.label,
         "active_window_id": model.active_window,
@@ -1324,11 +1516,12 @@ fn server_status(inner: &Inner, session_count: usize) -> Value {
         "api_revision": API_REVISION,
         "api_min_revision": 0,
         "config": { "generation": 1, "hash": "" },
+        // `admission` is left out: the bridge answers on a 0600 socket and has
+        // no peer-credential check of its own to advertise.
         "listeners": [{
             "endpoint": format!("unix://{}", inner.listen.display()),
             "addresses": [inner.listen.display().to_string()],
             "transport": "unix",
-            "admission": "peer_credentials",
             "primary": true,
         }],
         "tailscale": { "state": "disabled", "allow_tailnet_members": false },
@@ -1340,6 +1533,39 @@ fn string_field<'a>(payload: &'a Value, field: &str) -> RexResult<&'a str> {
         RexError::new(
             "bad_request",
             format!("the request needs a string field {field}"),
+        )
+    })
+}
+
+/// The revision of the tree keeps across a restart: a read that finds a file
+/// it cannot parse is a failure, not a reason to start at zero.
+fn read_revision(path: &Path) -> Result<u64> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => text.trim().parse::<u64>().with_context(|| {
+            format!(
+                "{} holds {:?}, which is not a revision",
+                path.display(),
+                text.trim()
+            )
+        }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(error) => Err(error).with_context(|| format!("failed to read {}", path.display())),
+    }
+}
+
+/// Write the revision through a temporary file in the same directory, so a
+/// crash leaves either the old value or the new one.
+fn write_revision(path: &Path, value: u64) -> Result<()> {
+    let temporary = path.with_extension("tmp");
+    std::fs::write(&temporary, value.to_string())
+        .with_context(|| format!("failed to write {}", temporary.display()))?;
+    std::fs::set_permissions(&temporary, PermissionsExt::from_mode(0o600))
+        .with_context(|| format!("failed to set the mode of {}", temporary.display()))?;
+    std::fs::rename(&temporary, path).with_context(|| {
+        format!(
+            "failed to move {} to {}",
+            temporary.display(),
+            path.display()
         )
     })
 }
@@ -1428,6 +1654,11 @@ async fn subscribe_events(inner: &Arc<Inner>) -> Result<()> {
             "payload": { "revision": revision },
         });
         let mut sent = 0;
+        let mut slow = 0;
+        let subscribers = {
+            let subscribers = inner.subscribers.lock().expect("subscribers");
+            subscribers.clone()
+        };
         for entry in &sessions {
             let event = json!({
                 "type": "session_event",
@@ -1436,15 +1667,23 @@ async fn subscribe_events(inner: &Arc<Inner>) -> Result<()> {
                     "event": payload,
                 },
             });
-            let subscribers = {
-                let subscribers = inner.subscribers.lock().expect("subscribers");
-                subscribers.clone()
-            };
-            for subscriber in subscribers.iter() {
-                if subscriber.send(event.clone()).await.is_ok() {
-                    sent += 1;
+            for subscriber in &subscribers {
+                // One client that stops reading must not stall the tree events
+                // of every other client.
+                match subscriber.try_send(event.clone()) {
+                    Ok(()) => sent += 1,
+                    Err(mpsc::error::TrySendError::Full(_)) => slow += 1,
+                    Err(mpsc::error::TrySendError::Closed(_)) => {}
                 }
             }
+        }
+        if slow > 0 {
+            tracing::info!(event = "events.slow_subscriber", dropped = slow, "dropped");
+            inner
+                .subscribers
+                .lock()
+                .expect("subscribers")
+                .retain(|sender| !sender.is_closed());
         }
         tracing::info!(
             event = "events.session_view_changed",
@@ -1526,4 +1765,68 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
         month_prime - 9
     } as u32;
     (if month <= 2 { year + 1 } else { year }, month, day)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch() -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "pohunek-rex-host-revision-{}-{}",
+            std::process::id(),
+            random_hex(4)
+        ));
+        std::fs::create_dir(&path).expect("scratch directory");
+        path
+    }
+
+    #[test]
+    fn the_revision_survives_a_restart_and_refuses_a_damaged_file() {
+        let directory = scratch();
+        let file = directory.join("revision");
+        assert_eq!(
+            read_revision(&file).expect("a missing file starts at zero"),
+            0
+        );
+        write_revision(&file, 7).expect("write");
+        assert_eq!(read_revision(&file).expect("read back"), 7);
+        assert!(
+            !directory.join("revision.tmp").exists(),
+            "the temporary file is renamed away"
+        );
+        std::fs::write(&file, "not a number").expect("damage the file");
+        assert!(
+            read_revision(&file).is_err(),
+            "a damaged file is an error, not a silent zero"
+        );
+        std::fs::remove_dir_all(&directory).expect("cleanup");
+    }
+
+    /// A client with two data connections on one block keeps the newer one when
+    /// the older one closes, and loses the newer one when it closes itself.
+    #[test]
+    fn closing_one_data_connection_leaves_the_other_input_slot_alone() {
+        let (older, _older_rx) = mpsc::channel::<Vec<u8>>(4);
+        let (newer, _newer_rx) = mpsc::channel::<Vec<u8>>(4);
+        let mut slots = InputSlots::default();
+        slots.bind("client:a", 1, "block:b", older.clone());
+        slots.bind("client:a", 2, "block:b", newer.clone());
+
+        slots.release("client:a", 1);
+        assert!(
+            slots.get("client:a", "block:b").is_some(),
+            "the older connection must not clear the newer slot"
+        );
+
+        slots.release("client:a", 2);
+        assert!(
+            slots.get("client:a", "block:b").is_none(),
+            "the newest connection clears its own slot"
+        );
+        assert!(
+            slots.get("client:a", "block:other").is_none(),
+            "a slot answers only its own block"
+        );
+    }
 }

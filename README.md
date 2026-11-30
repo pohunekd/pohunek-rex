@@ -168,3 +168,11 @@ cargo test --workspace --locked
 ```
 
 CI runs the build and the clippy step on `ubuntu-latest`.
+
+## Rex host spike
+
+`crates/pohunek-rex-host` is the spike that serves Pohunek sessions through the
+Rex host protocol, so a Rex server can list and attach them without the Lua
+module. It is not published and not part of the install above; what it proved,
+how to run its gates and what is still open is in
+[docs/spike-d.md](docs/spike-d.md).

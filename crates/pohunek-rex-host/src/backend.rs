@@ -42,7 +42,6 @@ pub struct Window {
 pub struct Model {
     pub id: String,
     pub label: String,
-    pub revision: u64,
     pub active_window: String,
     pub windows: Vec<Window>,
 }
@@ -156,15 +155,29 @@ impl Backend {
     }
 
     /// Open the bytes of one block's data connection.
+    ///
+    /// `size` is the size a Rex client asked for, and `None` when no client
+    /// has sized the block. The second value is the size the stream should
+    /// announce: the client's, otherwise the one the backend reads from its
+    /// own source, otherwise `None` (announce the default without asking the
+    /// source to change).
     pub async fn open_data(
         &self,
         session_id: &str,
         block_id: &str,
-        size: (u16, u16),
-    ) -> RexResult<Source> {
+        size: Option<(u16, u16)>,
+    ) -> RexResult<(Source, Option<(u16, u16)>)> {
         match self {
-            Self::Fake(fake) => fake.open_data(session_id, block_id),
+            Self::Fake(fake) => fake.open_data(session_id, block_id, size),
             Self::Pohunek(pohunek) => pohunek.open_data(session_id, block_id, size).await,
+        }
+    }
+
+    /// Check that a block belongs to a session.
+    pub async fn ensure_block(&self, session_id: &str, block_id: &str) -> RexResult<()> {
+        match self {
+            Self::Fake(fake) => fake.ensure_block(session_id, block_id),
+            Self::Pohunek(pohunek) => pohunek.ensure_block(session_id, block_id).await,
         }
     }
 

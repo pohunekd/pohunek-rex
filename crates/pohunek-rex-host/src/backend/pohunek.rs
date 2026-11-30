@@ -5,8 +5,8 @@
 //! `crates/pohunek-rex`'s `tree.rs`, reused as a path dependency. Each window
 //! holds one block, and the block's data connection is a raw Pohunek attach.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 use pohunek_client::protocol::method::{SessionAttach, SessionList, SessionRead, SessionResize};
 use pohunek_client::protocol::{
@@ -21,17 +21,25 @@ use super::{Entry, Model, RexError, RexResult, Source, Window, TERMINAL_CREATOR}
 /// One Pohunek daemon, reached over its local socket.
 pub struct Pohunek {
     socket: PathBuf,
-    /// The revision the bridge reports next. Rex compares revisions inside one
-    /// session only, so a counter that grows with every view is enough here.
-    revision: Mutex<u64>,
+}
+
+/// One session list read: the tree model and the current PTY size of each
+/// session, so a data connection can attach without changing a live PTY.
+struct Inventory {
+    sessions: Vec<pohunek_rex::model::Session>,
+    sizes: HashMap<String, (u16, u16)>,
+}
+
+/// The Pohunek session behind one Rex block.
+struct BlockRef {
+    pohunek_id: String,
+    /// The size the daemon reports for that session.
+    size: Option<(u16, u16)>,
 }
 
 impl Pohunek {
     pub fn new(socket: PathBuf) -> Self {
-        Self {
-            socket,
-            revision: Mutex::new(1),
-        }
+        Self { socket }
     }
 
     /// The daemon socket.
@@ -67,8 +75,8 @@ impl Pohunek {
     }
 
     /// Every Pohunek session of the daemon, in the tolerant model of
-    /// `pohunek-rex`.
-    async fn sessions_model(&self) -> RexResult<Vec<pohunek_rex::model::Session>> {
+    /// `pohunek-rex`, with the PTY size the daemon reports for each one.
+    async fn inventory(&self) -> RexResult<Inventory> {
         let mut client = self.connect().await?;
         let infos = client
             .call::<SessionList>(SessionListParams {
@@ -77,19 +85,25 @@ impl Pohunek {
             .await
             .map_err(fail)?;
         let mut sessions = Vec::with_capacity(infos.len());
+        let mut sizes = HashMap::with_capacity(infos.len());
         for info in infos {
+            let id = info.id.0.clone();
+            let size = (info.cols, info.rows);
             let value = serde_json::to_value(&info).map_err(fail)?;
             let session: pohunek_rex::model::Session =
                 serde_json::from_value(value).map_err(fail)?;
+            if size.0 > 0 && size.1 > 0 {
+                sizes.insert(id, size);
+            }
             sessions.push(session);
         }
-        Ok(sessions)
+        Ok(Inventory { sessions, sizes })
     }
 
     /// The roots, which are the Rex sessions.
     pub async fn sessions(&self) -> RexResult<Vec<Entry>> {
-        let sessions = self.sessions_model().await?;
-        let nodes = pohunek_rex::tree::forest(&sessions);
+        let inventory = self.inventory().await?;
+        let nodes = pohunek_rex::tree::forest(&inventory.sessions);
         Ok(nodes
             .iter()
             .filter(|node| node.ancestors.is_empty())
@@ -104,8 +118,9 @@ impl Pohunek {
     /// One Rex session: the root and the live sessions under it.
     pub async fn model(&self, session_id: &str) -> RexResult<Model> {
         let uuid = pohunek_session_id(session_id)?.to_string();
-        let sessions = self.sessions_model().await?;
-        let pohunek_id = sessions
+        let inventory = self.inventory().await?;
+        let pohunek_id = inventory
+            .sessions
             .iter()
             .find(|session| crate::ids::session_uuid(&session.id) == uuid)
             .map(|session| session.id.clone())
@@ -115,15 +130,11 @@ impl Pohunek {
                     format!("no Pohunek session has the Rex id {session_id}"),
                 )
             })?;
-        self.model_of(&sessions, &pohunek_id)
+        Self::model_of(&inventory.sessions, &pohunek_id)
     }
 
     /// One Rex session, from a session list the caller already read.
-    fn model_of(
-        &self,
-        sessions: &[pohunek_rex::model::Session],
-        pohunek_id: &str,
-    ) -> RexResult<Model> {
+    fn model_of(sessions: &[pohunek_rex::model::Session], pohunek_id: &str) -> RexResult<Model> {
         let nodes = pohunek_rex::tree::forest(sessions);
         let node = pohunek_rex::tree::node_of(&nodes, pohunek_id).ok_or_else(|| {
             RexError::new(
@@ -153,15 +164,9 @@ impl Pohunek {
             .map(|window| window.id.clone())
             .unwrap_or_default();
         let root = node.root();
-        let revision = {
-            let mut revision = self.revision.lock().expect("revision");
-            *revision += 1;
-            *revision
-        };
         Ok(Model {
             id: rex_session_id(&root_id),
             label: label(root),
-            revision,
             active_window,
             windows,
         })
@@ -175,7 +180,8 @@ impl Pohunek {
         args: &Value,
         size: (u16, u16),
     ) -> RexResult<Value> {
-        let pohunek_id = self.block_session(session_id, block_id).await?;
+        let block = self.block_session(session_id, block_id).await?;
+        let pohunek_id = block.pohunek_id;
         match method {
             "title" => Ok(json!({ "title": "" })),
             "pwd" => Ok(json!({})),
@@ -205,8 +211,7 @@ impl Pohunek {
                 Ok(json!({ "bytes_written": written }))
             }
             "resize" => {
-                let columns = args.get("columns").and_then(Value::as_u64).unwrap_or(0) as u16;
-                let rows = args.get("rows").and_then(Value::as_u64).unwrap_or(0) as u16;
+                let (columns, rows) = dimensions(args)?;
                 self.resize(session_id, block_id, columns, rows).await?;
                 Ok(json!({}))
             }
@@ -236,16 +241,23 @@ impl Pohunek {
         &self,
         session_id: &str,
         block_id: &str,
-        size: (u16, u16),
-    ) -> RexResult<Source> {
-        let pohunek_id = self.block_session(session_id, block_id).await?;
-        let dimensions = TerminalDimensions::new(size.0.max(1), size.1.max(1))
+        size: Option<(u16, u16)>,
+    ) -> RexResult<(Source, Option<(u16, u16)>)> {
+        let block = self.block_session(session_id, block_id).await?;
+        let pohunek_id = block.pohunek_id;
+        // A client that has not sized the block keeps the session's current
+        // size: the daemon resizes the PTY to whatever the attach asks for, so
+        // a read-only capture must not ask for a smaller one.
+        let requested = size.or(block.size);
+        let dimensions = requested
+            .map(|(cols, rows)| TerminalDimensions::new(cols.max(1), rows.max(1)))
+            .transpose()
             .map_err(|error| RexError::new("bad_request", error.to_string()))?;
         let mut client = self.connect().await?;
         let attach = client
             .call::<SessionAttach>(SessionAttachParams {
                 session_id: SessionId(pohunek_id.clone()),
-                initial_dimensions: Some(dimensions),
+                initial_dimensions: dimensions,
                 origin_session_id: None,
                 origin_daemon_id: None,
                 origin_worker_id: None,
@@ -267,10 +279,18 @@ impl Pohunek {
                 ));
             }
         };
-        Ok(Source::Pohunek {
-            stream,
-            _control: Box::new(client),
-        })
+        Ok((
+            Source::Pohunek {
+                stream,
+                _control: Box::new(client),
+            },
+            requested,
+        ))
+    }
+
+    /// Check that a block belongs to a session.
+    pub async fn ensure_block(&self, session_id: &str, block_id: &str) -> RexResult<()> {
+        self.block_session(session_id, block_id).await.map(|_| ())
     }
 
     /// Bytes typed without a data connection go through `session.input`.
@@ -280,7 +300,7 @@ impl Pohunek {
         block_id: &str,
         data: &[u8],
     ) -> RexResult<usize> {
-        let pohunek_id = self.block_session(session_id, block_id).await?;
+        let pohunek_id = self.block_session(session_id, block_id).await?.pohunek_id;
         let text = String::from_utf8_lossy(data).to_string();
         let mut client = self.connect().await?;
         client
@@ -303,7 +323,7 @@ impl Pohunek {
         cols: u16,
         rows: u16,
     ) -> RexResult<()> {
-        let pohunek_id = self.block_session(session_id, block_id).await?;
+        let pohunek_id = self.block_session(session_id, block_id).await?.pohunek_id;
         let mut client = self.connect().await?;
         client
             .call::<SessionResize>(SessionResizeParams {
@@ -317,7 +337,7 @@ impl Pohunek {
     }
 
     async fn format(&self, session_id: &str, block_id: &str) -> RexResult<String> {
-        let pohunek_id = self.block_session(session_id, block_id).await?;
+        let pohunek_id = self.block_session(session_id, block_id).await?.pohunek_id;
         let params = SessionReadParams::new(SessionId(pohunek_id), None, Some(200), None)
             .map_err(|error| RexError::new("bad_request", error.to_string()))?;
         let mut client = self.connect().await?;
@@ -326,20 +346,21 @@ impl Pohunek {
     }
 
     /// The Pohunek session behind a Rex block, after checking the IDs line up.
-    async fn block_session(&self, session_id: &str, block_id: &str) -> RexResult<String> {
+    async fn block_session(&self, session_id: &str, block_id: &str) -> RexResult<BlockRef> {
         let uuid = block_id.strip_prefix("block:").ok_or_else(|| {
             RexError::new(
                 "bad_request",
                 format!("block id {block_id} is not a Rex block id"),
             )
         })?;
-        let sessions = self.sessions_model().await?;
+        let inventory = self.inventory().await?;
+        let sessions = inventory.sessions;
         let pohunek_id = sessions
             .iter()
             .find(|session| crate::ids::block_uuid(&session.id) == uuid)
             .map(|session| session.id.clone())
             .ok_or_else(|| RexError::new("not_found", format!("no block {block_id}")))?;
-        let model = self.model_of(&sessions, &pohunek_id)?;
+        let model = Self::model_of(&sessions, &pohunek_id)?;
         let session_uuid = pohunek_session_id(session_id)?;
         if crate::ids::session_uuid(
             pohunek_rex::tree::forest(&sessions)
@@ -361,13 +382,33 @@ impl Pohunek {
         {
             return Err(RexError::new("not_found", format!("no block {block_id}")));
         }
-        Ok(pohunek_id)
+        Ok(BlockRef {
+            size: inventory.sizes.get(&pohunek_id).copied(),
+            pohunek_id,
+        })
     }
 }
 
 /// A Pohunek session id as a Rex session id.
 pub fn rex_session_id(pohunek_id: &str) -> String {
     format!("session:{}", crate::ids::session_uuid(pohunek_id))
+}
+
+/// The `columns` and `rows` of a `resize` call, refused when out of range.
+fn dimensions(args: &Value) -> RexResult<(u16, u16)> {
+    let columns = args.get("columns").and_then(Value::as_u64).unwrap_or(0);
+    let rows = args.get("rows").and_then(Value::as_u64).unwrap_or(0);
+    let columns = u16::try_from(columns)
+        .map_err(|_| RexError::new("bad_request", "columns does not fit a terminal"))?;
+    let rows = u16::try_from(rows)
+        .map_err(|_| RexError::new("bad_request", "rows does not fit a terminal"))?;
+    if columns == 0 || rows == 0 {
+        return Err(RexError::new(
+            "bad_request",
+            format!("the terminal needs nonzero columns and rows, got {columns}x{rows}"),
+        ));
+    }
+    Ok((columns, rows))
 }
 
 /// The Pohunek id a Rex session id names.

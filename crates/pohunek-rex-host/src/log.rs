@@ -2,10 +2,13 @@
 //!
 //! The bridge writes every control request and response here, so
 //! `docs/spike-d.md` can name the methods Rex.app and the `rex` CLI really
-//! called. Terminal payload bytes are never logged.
+//! called. Terminal payload bytes are never logged, and the file is opened
+//! 0600: it records method names and counts only, but it is still a record of
+//! one person's terminal use.
 
 use std::fs::{File, OpenOptions};
 use std::io;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -21,8 +24,12 @@ pub fn init(path: &Path) -> Result<()> {
     let file = OpenOptions::new()
         .create(true)
         .append(true)
+        .mode(0o600)
         .open(path)
         .with_context(|| format!("failed to open {}", path.display()))?;
+    // A log created by an earlier run may carry the umask mode.
+    std::fs::set_permissions(path, PermissionsExt::from_mode(0o600))
+        .with_context(|| format!("failed to set the mode of {}", path.display()))?;
     let file = Arc::new(Mutex::new(file));
     tracing_subscriber::fmt()
         .json()
