@@ -37,6 +37,48 @@ pub enum Command {
         /// Pohunek session id of a root, or of anything under it.
         root_id: String,
     },
+    /// Print the Rex ops that open the first blocked session, read from stdin.
+    NextBlocked,
+    /// Send one session a prompt, read from stdin.
+    SendPrompt {
+        /// Pohunek session id, as `sessions` prints it.
+        session_id: String,
+    },
+    /// Show a session's diff through a pager in this pane.
+    Diff {
+        /// Pohunek session id, as `sessions` prints it.
+        session_id: String,
+
+        /// The pager program and its arguments, such as `less -R`.
+        #[arg(
+            long,
+            value_name = "ARGV",
+            num_args = 1..,
+            required = true,
+            allow_hyphen_values = true
+        )]
+        pager: Vec<String>,
+    },
+    /// Stop one session and append the outcome to a JSON lines file.
+    ///
+    /// Stopping may take a long time, so the caller runs this detached and
+    /// reads the log file later.
+    Stop {
+        /// Pohunek session id, as `sessions` prints it.
+        session_id: String,
+
+        /// The log file; its directory is created when it is missing.
+        #[arg(long, value_name = "PATH")]
+        log_file: PathBuf,
+    },
+    /// Rename one session.
+    Rename {
+        /// Pohunek session id, as `sessions` prints it.
+        session_id: String,
+
+        /// The new display name.
+        name: String,
+    },
     /// Print the runtime picker: title and items.
     Runtimes,
     /// Print the project picker: title and items.

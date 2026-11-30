@@ -5,7 +5,7 @@
 //! `{"cli_version", "protocol", "err": {"class", "code", "msg"}}` on failure.
 
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::{bail, Context, Result};
@@ -21,6 +21,11 @@ pub struct Pohunek {
 impl Pohunek {
     pub fn new(bin: PathBuf) -> Self {
         Self { bin }
+    }
+
+    /// The path of the CLI, for a caller that runs it without `--json`.
+    pub fn bin(&self) -> &Path {
+        &self.bin
     }
 
     /// Runs `bin <args> --json` and returns its `ok` value.
