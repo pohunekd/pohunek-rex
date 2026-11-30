@@ -25,6 +25,13 @@ use anyhow::{bail, Context, Result};
 /// The PAM service name an admitted session must carry: the peer logged in
 /// over ssh.
 pub const SSHD_SERVICE: &str = "sshd";
+
+/// The logind session state of a live login.
+pub const LOGIND_STATE_ACTIVE: &str = "active";
+
+/// The logind session state of a session being torn down, after its owner
+/// logged out but while its scope may still hold forked processes.
+pub const LOGIND_STATE_CLOSING: &str = "closing";
 /// Why a connection was refused. The names are stable: they go into the
 /// refusal log lines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,6 +59,10 @@ pub enum RefuseReason {
     /// The logind remote host is one of the host's own addresses; refused
     /// even when it is on the allowlist.
     OwnAddressRefused,
+    /// The peer's logind session is being torn down, so the login it names
+    /// has ended: a forked process left in the scope must not reach the
+    /// bridge after its owner logged out.
+    SessionClosing,
     /// The peer's session scope already holds a live Pohunek session.
     SharedWithLiveSession,
     /// The live-session-scope check did not answer within its bound.
@@ -73,6 +84,7 @@ impl RefuseReason {
             Self::RemoteHostUnlisted => "remote_host_unlisted",
             Self::LoopbackRefused => "loopback_refused",
             Self::OwnAddressRefused => "own_address_refused",
+            Self::SessionClosing => "session_closing",
             Self::SharedWithLiveSession => "shared_with_live_session",
             Self::LiveScopesTimedOut => "live_scopes_timeout",
         }
@@ -88,6 +100,9 @@ pub struct LogindRecord {
     pub remote: bool,
     /// The remote host, as logind reports it; empty when there is none.
     pub remote_host: String,
+    /// The logind session state, for example `active`, `online` or `closing`.
+    /// A session being torn down reports `closing`.
+    pub state: String,
 }
 
 /// The logind session scope a cgroup path names.
@@ -134,9 +149,10 @@ pub enum Verdict {
 ///
 /// The order follows the design: the peer must be the bridge owner's uid, its
 /// cgroup must name the owner's logind session scope, logind must attest the
-/// session, the session must be an sshd login from an allowlisted remote IP
-/// literal that is neither loopback nor one of the host's own addresses, and
-/// the session scope must not hold a live Pohunek session.
+/// session, the session must not be one being torn down, the session must be an
+/// sshd login from an allowlisted remote IP literal that is neither loopback
+/// nor one of the host's own addresses, and the session scope must not hold a
+/// live Pohunek session.
 #[must_use]
 pub fn decide(d: &Decision<'_>) -> Verdict {
     // 1. The peer must run as the bridge owner's uid.
@@ -157,7 +173,12 @@ pub fn decide(d: &Decision<'_>) -> Verdict {
     let Some(record) = d.logind else {
         return Verdict::Refuse(RefuseReason::LogindUnavailable);
     };
-    // 4. The session must be an sshd login from an allowlisted remote address.
+    // 4. The session must still be a live login: one being torn down must
+    // not stay reachable through the processes it left in its scope.
+    if record.state == LOGIND_STATE_CLOSING {
+        return Verdict::Refuse(RefuseReason::SessionClosing);
+    }
+    // 5. The session must be an sshd login from an allowlisted remote address.
     if record.service != SSHD_SERVICE {
         return Verdict::Refuse(RefuseReason::NotSshdService);
     }
@@ -186,7 +207,7 @@ pub fn decide(d: &Decision<'_>) -> Verdict {
     {
         return Verdict::Refuse(RefuseReason::RemoteHostUnlisted);
     }
-    // 5. The session scope must not hold a live Pohunek session.
+    // 6. The session scope must not hold a live Pohunek session.
     if d.live_session_scopes.contains(&scope) {
         return Verdict::Refuse(RefuseReason::SharedWithLiveSession);
     }
@@ -719,6 +740,7 @@ pub struct Systemd {
     is_remote: SdSessionIntFn,
     get_service: SdSessionGetFn,
     get_remote_host: SdSessionGetFn,
+    get_state: SdSessionGetFn,
 }
 
 // SAFETY: the resolved sd-login functions are thread-safe, and the handle is
@@ -766,11 +788,15 @@ impl Systemd {
         let get_remote_host =
             // SAFETY: `dlsym_fn` checks the symbol is present and types it.
             unsafe { dlsym_fn(handle.0, c"sd_session_get_remote_host") }?;
+        let get_state =
+            // SAFETY: `dlsym_fn` checks the symbol is present and types it.
+            unsafe { dlsym_fn(handle.0, c"sd_session_get_state") }?;
         Some(Systemd {
             _handle: handle,
             is_remote,
             get_service,
             get_remote_host,
+            get_state,
         })
     }
 
@@ -789,10 +815,12 @@ impl Systemd {
         let remote_host = self
             .get_string(self.get_remote_host, ptr)
             .unwrap_or_default();
+        let state = self.get_string(self.get_state, ptr)?;
         Some(LogindRecord {
             service,
             remote: remote_rc > 0,
             remote_host,
+            state,
         })
     }
 
@@ -931,7 +959,7 @@ mod tests {
     use super::{
         capture, cgroup_error_is_process_gone, decide, host_addresses, live_session_scopes,
         parse_allowlist, session_scope, CaptureFailure, Decision, Gate, LogindRecord, RefuseReason,
-        ScopeId, Systemd, Verdict, SSHD_SERVICE,
+        ScopeId, Systemd, Verdict, LOGIND_STATE_ACTIVE, LOGIND_STATE_CLOSING, SSHD_SERVICE,
     };
     use std::net::IpAddr;
 
@@ -957,6 +985,7 @@ mod tests {
                     service: SSHD_SERVICE.to_owned(),
                     remote: true,
                     remote_host: "203.0.113.7".to_owned(),
+                    state: LOGIND_STATE_ACTIVE.to_owned(),
                 }),
                 allow: vec!["203.0.113.7".parse::<IpAddr>().expect("parse ip")],
                 host: Vec::new(),
@@ -982,7 +1011,22 @@ mod tests {
             service: service.to_owned(),
             remote,
             remote_host: remote_host.to_owned(),
+            state: LOGIND_STATE_ACTIVE.to_owned(),
         }
+    }
+
+    #[test]
+    fn refuses_a_session_that_is_being_torn_down() {
+        let case = Case {
+            logind: Some(LogindRecord {
+                service: SSHD_SERVICE.to_owned(),
+                remote: true,
+                remote_host: "203.0.113.7".to_owned(),
+                state: LOGIND_STATE_CLOSING.to_owned(),
+            }),
+            ..Case::ssh_login()
+        };
+        assert_eq!(case.run(), Verdict::Refuse(RefuseReason::SessionClosing));
     }
 
     #[test]
