@@ -8,10 +8,11 @@
 mod cli;
 mod exec_attach;
 mod items;
-mod model;
 mod ops;
 mod pohunek;
-mod tree;
+
+use pohunek_rex::model;
+use pohunek_rex::tree;
 
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
