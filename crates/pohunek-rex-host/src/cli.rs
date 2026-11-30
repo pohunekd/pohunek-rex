@@ -44,43 +44,49 @@ pub enum Command {
 
     /// Serve the Rex host protocol on a Unix socket.
     Serve {
-        /// Absolute path of the Unix socket the bridge listens on.
+        /// Deployment configuration: the socket, the log directory, the
+        /// snapshot, the allowlist and the live-scope bound. Every required
+        /// key must be present; there is no default for a security-relevant
+        /// value.
         #[arg(long, value_name = "PATH")]
-        listen: PathBuf,
-
-        /// JSON lines log file. Every control request and response is written.
-        #[arg(long, value_name = "PATH")]
-        log_file: PathBuf,
-
-        /// Pohunek daemon socket, or `auto` for `$XDG_RUNTIME_DIR/pohunek/daemon.sock`.
-        #[arg(long, value_name = "PATH|auto", default_value = "auto")]
-        pohunek_socket: String,
-
-        /// Answer with the fixed fake session of gate G1 instead of Pohunek.
-        #[arg(long)]
-        fake: bool,
-
-        /// File holding the GHOSTSNP snapshot the data channel replays (G1).
-        #[arg(long, value_name = "PATH")]
-        snapshot_file: Option<PathBuf>,
+        config: PathBuf,
 
         /// Run this command once the socket listens, then exit. Everything after
         /// `--` is the command; the spike uses it for the manual checks.
         #[arg(last = true, value_name = "ARGV")]
         exec: Vec<String>,
+    },
+
+    /// Install the deployment: generate the snapshot with a lab Rex server,
+    /// write the config and the user unit, and print the owner's commands.
+    ///
+    /// The unit is written but never enabled or started.
+    Install {
+        /// Install root. Default: the XDG config and state directories.
+        #[arg(long, value_name = "DIR")]
+        prefix: Option<PathBuf>,
 
         /// Remote address an admitted ssh login may come from, as an IP
-        /// literal. Repeat for more than one. Required: the allowlist is the
-        /// admission gate's only source of admitted hosts, and the bridge
-        /// fails at start without it.
+        /// literal. Repeat for more than one.
         #[arg(long, value_name = "ADDR", required = true)]
         allow_remote_host: Vec<String>,
 
         /// How many seconds the live-session-scope check may wait on the
-        /// Pohunek daemon for one connection. Required: the bound is part of
-        /// the admission precondition, and the bridge fails at start without
-        /// one.
+        /// Pohunek daemon for one connection.
         #[arg(long, value_name = "SECS", required = true)]
         live_scope_timeout: u64,
+
+        /// The Rex binary the snapshot is generated with.
+        #[arg(long, value_name = "PATH", default_value = "rex")]
+        rex: PathBuf,
+
+        /// Pohunek daemon socket, or `auto` for `$XDG_RUNTIME_DIR/pohunek/daemon.sock`.
+        #[arg(long, value_name = "PATH|auto", default_value = "auto")]
+        pohunek_socket: String,
+
+        /// Write `fake = true` into the config: a development aid for the
+        /// manual checks. A real install omits this.
+        #[arg(long)]
+        fake: bool,
     },
 }

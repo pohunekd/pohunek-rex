@@ -346,6 +346,7 @@ fn bind(path: &Path) -> Result<UnixListener> {
         Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
         _ => PathBuf::from("."),
     };
+    prepare_socket_dir(path, &parent)?;
     let name = path
         .file_name()
         .context("the listen path has no file name")?
@@ -368,6 +369,30 @@ fn bind(path: &Path) -> Result<UnixListener> {
     })();
     let _ = std::fs::remove_dir_all(&staging);
     result
+}
+
+/// Make sure the directory holding the socket exists.
+///
+/// The deployment places the socket in `$XDG_RUNTIME_DIR/pohunek-rex`, a tmpfs
+/// that is gone after a reboot, so `serve` recreates it there and holds it to
+/// 0700: the socket names one user's terminal. A socket outside that directory
+/// only gets a missing parent created; `serve` never changes the mode of an
+/// unrelated directory.
+fn prepare_socket_dir(path: &Path, parent: &Path) -> Result<()> {
+    match crate::config::runtime_socket_dir() {
+        Some(runtime_dir) if path.starts_with(&runtime_dir) => {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create {}", parent.display()))?;
+            std::fs::set_permissions(parent, PermissionsExt::from_mode(0o700))
+                .with_context(|| format!("failed to set the mode of {}", parent.display()))?;
+        }
+        _ if !parent.exists() => {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create {}", parent.display()))?;
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 async fn accept_loop(inner: Arc<Inner>, listener: UnixListener) -> Result<()> {
