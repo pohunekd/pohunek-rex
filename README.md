@@ -183,14 +183,19 @@ target/release/pohunek-rex-host --help
 
 Every accepted connection is admitted before its first byte: only a peer whose
 logind session is an `sshd` login from an allowlisted remote address is served.
-Every local peer is refused, agent sessions included.
+Every local peer is refused, agent sessions included. One limit remains: the
+gate admits any process in an admitted login's scope, not only its session
+leader, so a program a user leaves running from that login (a tmux server, a
+command started from that shell) stays admitted for as long as the login is
+`active`. The gate refuses the scope once the login is torn down.
 
 ### Install
 
 `install` generates the GHOSTSNP snapshot with a private lab Rex server, writes
-the config and the user unit, and prints the commands the owner runs. It never
-enables or starts the unit, and nothing Rex produces is written into the
-repository.
+the config and the user unit, records the lab binary's API revision beside the
+snapshot (`state/snapshot.api-revision.json`), and prints the commands the owner
+runs. It never enables or starts the unit, and nothing Rex produces is written
+into the repository. A second `install` onto an existing config is refused.
 
 ```sh
 target/release/pohunek-rex-host install \
@@ -237,10 +242,11 @@ target/release/pohunek-rex-host doctor --config ~/.config/pohunek-rex-host/confi
 ```
 
 `doctor` reports each check as an `ok` or `fail` line with a reason: the config,
-the socket and its private directory, the snapshot, a reach of the Pohunek
-daemon, the Rex API revision the bridge serves, and the admission preconditions
-(`libsystemd.so.0` loadable, the allowlist non-empty and canonical). It exits
-non-zero when any check fails.
+the backend it selects (`fake = true` fails), the socket and its private
+directory, the snapshot, a reach of the Pohunek daemon, the API revision
+`install` recorded from the lab server against the one the bridge serves, and
+the admission preconditions (`libsystemd.so.0` loadable, the allowlist non-empty
+and canonical). It exits non-zero when any check fails.
 
 ### Rex.app host entry
 

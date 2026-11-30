@@ -257,13 +257,11 @@ local client is refused by design now.
 
 **Known limit.** A process forked by a long-lived server (tmux, screen, a
 `nohup`'d job with a command channel) that was born inside an admitted ssh
-login scope inherits that scope's logind record: it is admitted, and it stays
-admitted after the login is torn down, because `KillUserProcesses=no` leaves
-the scope in `State=closing` and the gate checks neither the session state nor
-the scope's leader. **Slice 2 closed the state half of this:** a healthy live
-ssh login was measured to be `State=active`, and `closing` means teardown, so
-the gate now refuses a peer whose logind session is in `closing`. A fork that
-outlives its login is no longer admitted.
+login scope inherits that scope's logind record. The gate admits it only while
+the login's logind session is `active`; it refuses the session as soon as it is
+torn down (`closing`), so a fork that outlives its login is no longer admitted.
+The scope's leader is not checked: while the login is active, any process in its
+scope, not only the session leader, is admitted.
 
 ## Risks
 
