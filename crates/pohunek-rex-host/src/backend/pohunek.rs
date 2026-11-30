@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use pohunek_client::protocol::method::{SessionAttach, SessionList, SessionRead, SessionResize};
 use pohunek_client::protocol::{
     SessionAttachParams, SessionId, SessionListParams, SessionReadParams, SessionResizeParams,
-    TerminalDimensions,
+    SessionState, TerminalDimensions,
 };
 use pohunek_client::{attach_raw_local_with_options, Client, ClientOptions, OriginSource};
 use serde_json::{json, Value};
@@ -106,10 +106,13 @@ impl Pohunek {
     }
 
     /// The pids of the sessions the daemon reports, for the admission gate's
-    /// shared-scope check. Every listed pid counts regardless of session
-    /// state (a `Starting` or `Stopped` session may still have a process in
-    /// the scope); a process that is already gone is skipped anyway by the
-    /// caller.
+    /// shared-scope check. A session that finished (`Done`) or failed
+    /// (`Failed`) has no process left in its scope, so its pid is skipped: the
+    /// daemon keeps such a session in its list, and counting its stale pid
+    /// would refuse a fresh login whose scope the kernel gave that pid a new
+    /// owner in. `Starting`, `Running` and `Stopped` all count, because each
+    /// may still hold a process in the scope. A process that is already gone is
+    /// skipped by the caller anyway.
     pub async fn live_pids(&self) -> RexResult<Vec<u32>> {
         let mut client = self.connect().await?;
         let infos = client
@@ -118,7 +121,11 @@ impl Pohunek {
             })
             .await
             .map_err(fail)?;
-        Ok(infos.into_iter().map(|info| info.pid).collect())
+        Ok(infos
+            .into_iter()
+            .filter(|info| !is_finished(info.state))
+            .map(|info| info.pid)
+            .collect())
     }
 
     /// The roots, which are the Rex sessions.
@@ -434,6 +441,27 @@ fn is_live(session: &pohunek_rex::model::Session) -> bool {
     matches!(session.state.as_str(), "running" | "starting")
 }
 
+/// Whether a session state means the session is over and its process is gone.
+/// Such a session stays in the daemon's list, so its pid must not count as a
+/// live scope of the admission gate.
+fn is_finished(state: SessionState) -> bool {
+    matches!(state, SessionState::Done | SessionState::Failed)
+}
+
 fn fail(error: impl std::fmt::Display) -> RexError {
     RexError::new("internal", error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_done_and_failed_count_as_finished() {
+        assert!(is_finished(SessionState::Done));
+        assert!(is_finished(SessionState::Failed));
+        assert!(!is_finished(SessionState::Starting));
+        assert!(!is_finished(SessionState::Running));
+        assert!(!is_finished(SessionState::Stopped));
+    }
 }

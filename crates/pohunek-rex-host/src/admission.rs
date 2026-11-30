@@ -436,15 +436,18 @@ impl std::error::Error for LiveScopeError {}
 /// pid can be skipped when collecting live scopes. Every other error fails
 /// the check closed.
 fn cgroup_error_is_process_gone(error: &std::io::Error) -> bool {
+    // `read_to_string` on a dead pid reports `NotFound`; a syscall-based read
+    // would report `ESRCH`. Both mean the same thing here: no such process.
     matches!(error.kind(), std::io::ErrorKind::NotFound)
+        || error.raw_os_error() == Some(libc::ESRCH)
 }
 
 /// The session scopes that hold a live Pohunek session, from the session pids
-/// the backend reported. A pid whose process is already gone (`NotFound`) and
-/// pid 0 are skipped: they are not a scope that could be shared. Any other
-/// read error fails the whole check closed: the gate cannot rule out that the
-/// peer shares that scope. A live session whose cgroup is not a logind session
-/// scope cannot be in the peer's scope, so it is skipped.
+/// the backend reported. A pid whose process is already gone (`NotFound` or
+/// `ESRCH`) and pid 0 are skipped: they are not a scope that could be shared.
+/// Any other read error fails the whole check closed: the gate cannot rule out
+/// that the peer shares that scope. A live session whose cgroup is not a logind
+/// session scope cannot be in the peer's scope, so it is skipped.
 pub fn live_session_scopes(pids: &[u32]) -> Result<Vec<ScopeId>, LiveScopeError> {
     let mut scopes = Vec::new();
     for &pid in pids {
@@ -1323,78 +1326,19 @@ mod tests {
     }
 
     #[test]
-    fn a_gone_process_error_is_the_only_skipped_cgroup_error() {
-        // `NotFound` is a vanished session process: skipped. Every other read
-        // error leaves the check failing closed.
+    fn only_a_vanished_process_error_is_skipped() {
+        // `NotFound` and `ESRCH` are a vanished session process: skipped.
+        // Every other read error leaves the check failing closed.
         assert!(cgroup_error_is_process_gone(&std::io::Error::from(
             std::io::ErrorKind::NotFound
         )));
+        assert!(cgroup_error_is_process_gone(
+            &std::io::Error::from_raw_os_error(libc::ESRCH)
+        ));
         assert!(!cgroup_error_is_process_gone(&std::io::Error::from(
             std::io::ErrorKind::PermissionDenied
         )));
         assert!(!cgroup_error_is_process_gone(&std::io::Error::other("x")));
-    }
-
-    #[test]
-    fn live_scopes_skip_a_process_that_is_gone_and_pid_zero() {
-        // A listed session whose process has exited (the reap-to-state-update
-        // window, or a stale observer entry) and pid 0 from a starting record
-        // are not scopes that could be shared; neither may refuse every
-        // connection. A pid that cannot exist reads as `NotFound`.
-        assert_eq!(
-            live_session_scopes(&[u32::MAX]).expect("a gone pid is skipped"),
-            Vec::new()
-        );
-        assert_eq!(
-            live_session_scopes(&[0]).expect("pid zero is skipped"),
-            Vec::new()
-        );
-    }
-
-    #[test]
-    fn live_scopes_skip_non_session_cgroups() {
-        // A real pid's cgroup may or may not be a session scope; either way
-        // the function returns without error (readable cgroup) and maps the
-        // scope when there is one. This exercises the happy path against the
-        // running process.
-        let scopes = live_session_scopes(&[std::process::id()]).expect("self cgroup is readable");
-        for scope in scopes {
-            assert!(session_scope(&format!(
-                "/user.slice/user-{}.slice/session-{}.scope",
-                scope.user, scope.session
-            ))
-            .is_some());
-        }
-    }
-
-    #[test]
-    fn gate_captures_and_decides_a_peer() {
-        // Host probe: captures the real peer of a socket pair and decides it;
-        // the local peer of this test process is never admitted.
-        use std::os::fd::AsRawFd;
-        use std::os::unix::net::UnixStream;
-
-        let gate = Gate::new(vec!["203.0.113.7".parse().expect("parse ip")]).expect("build gate");
-        let (a, _b) = UnixStream::pair().expect("socket pair");
-        let peer = gate.capture(a.as_raw_fd()).expect("capture the peer");
-        assert_eq!(peer.pid, std::process::id());
-        // The local peer is a worker unit (or not a session scope at all), so
-        // the gate refuses it; it never admits a local peer.
-        let refused = gate.decide(&peer, &[]);
-        assert!(refused.is_err());
-    }
-
-    #[test]
-    fn captures_a_socketpair_peer() {
-        // Host probe: captures the real peer facts over a socket pair.
-        use std::os::fd::AsRawFd;
-        use std::os::unix::net::UnixStream;
-
-        let (a, _b) = UnixStream::pair().expect("socket pair");
-        let ctx = capture(a.as_raw_fd(), None).expect("capture the peer");
-        assert_eq!(ctx.pid, std::process::id());
-        assert_eq!(ctx.uid, unsafe { libc::geteuid() });
-        assert!(ctx.cgroup_path.is_some());
     }
 
     #[test]
@@ -1405,29 +1349,103 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn logind_lookup_fails_closed_for_an_unknown_session() {
-        // Host probe: needs `libsystemd.so.0`. When the library is missing the
-        // gate is closed anyway; the skip must be visible, never silent.
-        let Some(systemd) = Systemd::load() else {
-            eprintln!(
-                "skipped: libsystemd.so.0 is not loadable on this host, so the dlopen'd sd-login lookup is not probed"
-            );
-            return;
-        };
-        assert!(systemd
-            .session_record("definitely-not-a-session-xyz")
-            .is_none());
-    }
+    /// Tests that read the real host: `/proc`, a real socket pair, this
+    /// machine's interfaces and `libsystemd.so.0`. They prove that the code
+    /// wires live host state into the pure decision covered above. When
+    /// `libsystemd.so.0` is not loadable the sd-login probe is skipped with a
+    /// visible reason, never silently passed; the pure tests need no host.
+    mod host_probes {
+        use super::*;
 
-    #[test]
-    fn host_addresses_are_parsed_and_deduped() {
-        // Host probe: enumerates the real interfaces.
-        let hosts = host_addresses().expect("enumerate addresses");
-        assert!(!hosts.is_empty());
-        let mut sorted = hosts.clone();
-        sorted.sort();
-        sorted.dedup();
-        assert_eq!(hosts, sorted);
+        #[test]
+        fn live_scopes_skip_a_process_that_is_gone_and_pid_zero() {
+            // A listed session whose process has exited (the reap-to-state
+            // update window, or a stale observer entry) and pid 0 from a
+            // starting record are not scopes that could be shared; neither may
+            // refuse every connection. A pid that cannot exist reads as
+            // `NotFound`.
+            assert_eq!(
+                live_session_scopes(&[u32::MAX]).expect("a gone pid is skipped"),
+                Vec::new()
+            );
+            assert_eq!(
+                live_session_scopes(&[0]).expect("pid zero is skipped"),
+                Vec::new()
+            );
+        }
+
+        #[test]
+        fn live_scopes_skip_non_session_cgroups() {
+            // A real pid's cgroup may or may not be a session scope; either
+            // way the function returns without error (readable cgroup) and
+            // maps the scope when there is one. This exercises the happy path
+            // against the running process.
+            let scopes =
+                live_session_scopes(&[std::process::id()]).expect("self cgroup is readable");
+            for scope in scopes {
+                assert!(session_scope(&format!(
+                    "/user.slice/user-{}.slice/session-{}.scope",
+                    scope.user, scope.session
+                ))
+                .is_some());
+            }
+        }
+
+        #[test]
+        fn gate_captures_and_decides_a_peer() {
+            // Captures the real peer of a socket pair and decides it; the
+            // local peer of this test process is never admitted.
+            use std::os::fd::AsRawFd;
+            use std::os::unix::net::UnixStream;
+
+            let gate =
+                Gate::new(vec!["203.0.113.7".parse().expect("parse ip")]).expect("build gate");
+            let (a, _b) = UnixStream::pair().expect("socket pair");
+            let peer = gate.capture(a.as_raw_fd()).expect("capture the peer");
+            assert_eq!(peer.pid, std::process::id());
+            // The local peer is a worker unit (or not a session scope at all),
+            // so the gate refuses it; it never admits a local peer.
+            let refused = gate.decide(&peer, &[]);
+            assert!(refused.is_err());
+        }
+
+        #[test]
+        fn captures_a_socketpair_peer() {
+            // Captures the real peer facts over a socket pair.
+            use std::os::fd::AsRawFd;
+            use std::os::unix::net::UnixStream;
+
+            let (a, _b) = UnixStream::pair().expect("socket pair");
+            let ctx = capture(a.as_raw_fd(), None).expect("capture the peer");
+            assert_eq!(ctx.pid, std::process::id());
+            assert_eq!(ctx.uid, unsafe { libc::geteuid() });
+            assert!(ctx.cgroup_path.is_some());
+        }
+
+        #[test]
+        fn logind_lookup_fails_closed_for_an_unknown_session() {
+            // Needs `libsystemd.so.0`. When the library is missing the gate is
+            // closed anyway; the skip must be visible, never silent.
+            let Some(systemd) = Systemd::load() else {
+                eprintln!(
+                    "skipped: libsystemd.so.0 is not loadable on this host, so the dlopen'd sd-login lookup is not probed"
+                );
+                return;
+            };
+            assert!(systemd
+                .session_record("definitely-not-a-session-xyz")
+                .is_none());
+        }
+
+        #[test]
+        fn host_addresses_are_parsed_and_deduped() {
+            // Enumerates the real interfaces.
+            let hosts = host_addresses().expect("enumerate addresses");
+            assert!(!hosts.is_empty());
+            let mut sorted = hosts.clone();
+            sorted.sort();
+            sorted.dedup();
+            assert_eq!(hosts, sorted);
+        }
     }
 }
