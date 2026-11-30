@@ -45,8 +45,8 @@ use crate::help;
 const CONTROL_SUBPROTOCOL: &str = "rex.control.v1";
 /// The terminal subprotocol of the Rex host protocol.
 const DATA_SUBPROTOCOL: &str = "rex.data.terminal.v1";
-/// The API revision the bridge speaks.
-const API_REVISION: u64 = 24;
+/// The API revision the bridge speaks. `doctor` reports it.
+pub(crate) const API_REVISION: u64 = 24;
 /// How long a data ticket stays valid.
 const TICKET_TTL: Duration = Duration::from_secs(60);
 /// The largest control message the bridge accepts or sends.
@@ -60,7 +60,7 @@ pub struct Options {
     pub log_file: PathBuf,
     pub pohunek_socket: String,
     pub fake: bool,
-    pub snapshot_file: Option<PathBuf>,
+    pub snapshot_file: PathBuf,
     pub exec: Vec<String>,
     /// The allowlisted remote addresses of the admission gate. Required: the
     /// CLI refuses to start `serve` without one.
@@ -237,7 +237,7 @@ impl Inner {
 pub async fn run(options: Options) -> Result<()> {
     crate::log::init(&options.log_file)?;
 
-    let snapshot = load_snapshot(options.snapshot_file.as_deref())?;
+    let snapshot = load_snapshot(&options.snapshot_file)?;
     let revision_file = options.log_file.with_file_name("revision");
     let revision = read_revision(&revision_file)?;
 
@@ -346,6 +346,7 @@ fn bind(path: &Path) -> Result<UnixListener> {
         Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
         _ => PathBuf::from("."),
     };
+    prepare_socket_dir(path, &parent)?;
     let name = path
         .file_name()
         .context("the listen path has no file name")?
@@ -368,6 +369,30 @@ fn bind(path: &Path) -> Result<UnixListener> {
     })();
     let _ = std::fs::remove_dir_all(&staging);
     result
+}
+
+/// Make sure the directory holding the socket exists.
+///
+/// The deployment places the socket in `$XDG_RUNTIME_DIR/pohunek-rex`, a tmpfs
+/// that is gone after a reboot, so `serve` recreates it there and holds it to
+/// 0700: the socket names one user's terminal. A socket outside that directory
+/// only gets a missing parent created; `serve` never changes the mode of an
+/// unrelated directory.
+fn prepare_socket_dir(path: &Path, parent: &Path) -> Result<()> {
+    match crate::config::runtime_socket_dir() {
+        Some(runtime_dir) if path.starts_with(&runtime_dir) => {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create {}", parent.display()))?;
+            std::fs::set_permissions(parent, PermissionsExt::from_mode(0o700))
+                .with_context(|| format!("failed to set the mode of {}", parent.display()))?;
+        }
+        _ if !parent.exists() => {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create {}", parent.display()))?;
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 async fn accept_loop(inner: Arc<Inner>, listener: UnixListener) -> Result<()> {
@@ -1773,10 +1798,7 @@ fn write_revision(path: &Path, value: u64) -> Result<()> {
 }
 
 /// Load the captured snapshot and cut it at its FINISH record.
-fn load_snapshot(path: Option<&Path>) -> Result<Vec<u8>> {
-    let Some(path) = path else {
-        bail!("--snapshot-file is required: the bridge never builds a GHOSTSNP snapshot");
-    };
+fn load_snapshot(path: &Path) -> Result<Vec<u8>> {
     let bytes = std::fs::read(path)
         .with_context(|| format!("failed to read the snapshot {}", path.display()))?;
     let snapshot = Snapshot::parse(&bytes)

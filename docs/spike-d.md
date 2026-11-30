@@ -74,14 +74,14 @@ Data channel (terminal):
 | Owner in the resize message | `null` before any client claims the block |
 
 The bridge never encodes a snapshot. It loads the captured bytes up to the end
-of FINISH (`--snapshot-file`), replays them, then sends its own `resize` APC
-with its own channel nonce, and then whatever the block produces.
+of FINISH (the config's `snapshot_file`), replays them, then sends its own
+`resize` APC with its own channel nonce, and then whatever the block produces.
 
 ## G1: the Rex client accepts what we serve
 
-`pohunek-rex-host serve --fake` answers the control channel with one fixed
-session (one window, one block), advertises the methods it implements, and
-streams a fixed text after the snapshot.
+`pohunek-rex-host serve` with `fake = true` in its config answers the control
+channel with one fixed session (one window, one block), advertises the methods
+it implements, and streams a fixed text after the snapshot.
 
 Evidence (`/mnt/m2_4t/t/pohunek-rex-d-only/logs/g1-check.log`, `g1.jsonl`,
 `capture-g1/`):
@@ -109,7 +109,7 @@ commands, not only the control channel.
 
 ## G2: real Pohunek sessions
 
-`pohunek-rex-host serve` without `--fake` replaces the fixed session with the
+`pohunek-rex-host serve` with `fake = false` replaces the fixed session with the
 daemon:
 
 - a Rex session is a Pohunek root (`session.list` with `top_level`);
@@ -247,18 +247,21 @@ and decides it before the first byte: the peer must be the owner's uid inside a
 logind session scope that logind attests as an sshd login from an allowlisted
 remote address, and the scope must hold no live Pohunek session. A local peer
 is refused with a logged reason, and the refused Rex methods answer with an
-explicit error instead of `method_not_found`. The spike's `serve` commands
-below therefore need `--allow-remote-host` and `--live-scope-timeout` now, and
-their local clients are refused; the README and the deployment documentation
-are slice 2.
+explicit error instead of `method_not_found`. **Slice 2 made this a
+deployment:** `serve` reads one TOML config file (socket, log dir, snapshot,
+allowlist, live-scope bound) instead of flags, `install` writes that config,
+the snapshot and the user unit, and `doctor` checks a finished install. The
+README documents the config, the owner's `systemctl --user enable --now`, and
+the Rex.app host entry. The commands below are the spike's original run, so a
+local client is refused by design now.
 
 **Known limit.** A process forked by a long-lived server (tmux, screen, a
 `nohup`'d job with a command channel) that was born inside an admitted ssh
-login scope inherits that scope's logind record: it is admitted, and it stays
-admitted after the login is torn down, because `KillUserProcesses=no` leaves
-the scope in `State=closing` and the gate checks neither the session state nor
-the scope's leader. Slice 2 considers refusing logind state `closing` after a
-live Rex ssh login has been measured to pick the right threshold.
+login scope inherits that scope's logind record. The gate admits it only while
+the login's logind session is `active`; it refuses the session as soon as it is
+torn down (`closing`), so a fork that outlives its login is no longer admitted.
+The scope's leader is not checked: while the login is active, any process in its
+scope, not only the session leader, is admitted.
 
 ## Risks
 
@@ -306,6 +309,12 @@ Conditions for phase 2:
 All paths below are on this host; the lab server and the captured bytes are
 scratch, and neither is committed.
 
+The steps below are the spike's original run, before the admission gate and the
+config file. `serve` now reads one TOML config file instead of flags, and it
+admits only a peer that logind attests as an `sshd` login from
+`allow_remote_host`; the local list and attach steps therefore need an
+allowlisted ssh login. The deployment procedure is in the README.
+
 ```sh
 D=/mnt/m2_4t/t/pohunek-rex-d-only
 BIN=target/debug/pohunek-rex-host   # after cargo build --workspace
@@ -314,26 +323,35 @@ BIN=target/debug/pohunek-rex-host   # after cargo build --workspace
 $BIN probe --rex-socket $D/run/rex-lab.sock --out $D/capture-probe
 head -c 1157 $D/capture-probe/data-first-frame.bin > $D/capture-probe/snapshot.bin
 
-# 2. G1, fake session
-$BIN serve --listen $D/run/bridge.sock --log-file $D/logs/g1.jsonl --fake \
-    --snapshot-file $D/capture-probe/snapshot.bin \
+# 2. G1, fake session. `serve` reads a config file now; for a spike run write
+#    it by hand (`install` writes it for a real deployment). G1 sets
+#    `fake = true`; G2 and G3 use `false` (the default) and a per-run `log_dir`.
+cat > $D/config-g1.toml <<EOF
+socket = "$D/run/bridge.sock"
+log_dir = "$D/logs/g1"
+snapshot_file = "$D/capture-probe/snapshot.bin"
+allow_remote_host = ["203.0.113.7"]
+live_scope_timeout_secs = 5
+fake = true
+EOF
+$BIN serve --config $D/config-g1.toml \
     -- bash $D/scripts/g1-check.sh $D/run/bridge.sock $D/capture-g1 $BIN
 
 # 3. G2, real Pohunek sessions (only the rex-d-probe-* sessions it creates)
-$BIN serve --listen $D/run/bridge.sock --log-file $D/logs/g2.jsonl \
-    --snapshot-file $D/capture-probe/snapshot.bin \
+$BIN serve --config $D/config-g2.toml \
     -- bash $D/scripts/g2-r2-check.sh $D/run/bridge.sock $D/capture-g2 $BIN rex-d-probe-3
 
 # 3b. G2, the stale-size case: a Rex resize, a native resize, a capture
-$BIN serve --listen $D/run/bridge.sock --log-file $D/logs/g2-r3.jsonl \
-    --snapshot-file $D/capture-probe/snapshot.bin \
+$BIN serve --config $D/config-g2.toml \
     -- bash $D/scripts/g2-r3-check.sh $D/run/bridge.sock $D/capture-g2-r3 $BIN rex-d-probe-5
 
 # 4. G3, live tree (the fourth argument is the revision state file)
-$BIN serve --listen $D/run/bridge.sock --log-file $D/logs/g3.jsonl \
-    --snapshot-file $D/capture-probe/snapshot.bin \
+$BIN serve --config $D/config-g3.toml \
     -- bash $D/scripts/g3-check.sh $D/run/bridge.sock $D/capture-g3 session:<root> $D/logs/revision
 ```
+
+The G2 and G3 configs are the G1 file with `fake = true` removed and
+`log_dir = "$D/logs/g2"` and `"$D/logs/g3"`.
 
 `--exec` (everything after `--`) is the spike's self-check mode: the bridge
 runs one command once its socket listens, then exits. Without it, `serve` is an

@@ -1,0 +1,12 @@
+[Unit]
+Description=Pohunek as a Rex host bridge
+Documentation=https://github.com/pohunekd/pohunek-rex
+
+[Service]
+Type=simple
+ExecStart="@BINARY@" serve --config "@CONFIG@"
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

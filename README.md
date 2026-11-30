@@ -169,10 +169,101 @@ cargo test --workspace --locked
 
 CI runs the build and the clippy step on `ubuntu-latest`.
 
+## Rex host bridge
+
+`pohunek-rex-host` is the second half of the plan: a bridge that serves Pohunek
+sessions over the Rex **host protocol** on a Unix socket, so Rex.app on another
+machine reaches them through an ordinary Rex ssh host entry, without the Lua
+module. It is not published; build it from the checkout:
+
+```sh
+cargo build --workspace --release
+target/release/pohunek-rex-host --help
+```
+
+Every accepted connection is admitted before its first byte: only a peer whose
+logind session is an `sshd` login from an allowlisted remote address is served.
+Every local peer is refused, agent sessions included. One limit remains: the
+gate admits any process in an admitted login's scope, not only its session
+leader, so a program a user leaves running from that login (a tmux server, a
+command started from that shell) stays admitted for as long as the login is
+`active`. The gate refuses the scope once the login is torn down.
+
+### Install
+
+`install` generates the GHOSTSNP snapshot with a private lab Rex server, writes
+the config and the user unit, records the lab binary's API revision beside the
+snapshot (`state/snapshot.api-revision.json`), and prints the commands the owner
+runs. It never enables or starts the unit, and nothing Rex produces is written
+into the repository. A second `install` onto an existing config is refused.
+
+```sh
+target/release/pohunek-rex-host install \
+    --allow-remote-host 203.0.113.7 --allow-remote-host 2001:db8::1 \
+    --live-scope-timeout 5
+```
+
+With no `--prefix`, the config and the unit land in
+`$XDG_CONFIG_HOME/pohunek-rex-host/` and the snapshot and logs in
+`$XDG_STATE_HOME/pohunek-rex-host/`. `--prefix DIR` puts everything under `DIR`
+instead. The socket is always `$XDG_RUNTIME_DIR/pohunek-rex/bridge.sock`, in a
+directory the bridge holds to mode `0700`.
+
+### Config
+
+`serve` reads one TOML file and refuses to start when a required key is missing
+or invalid: there is no default for a security-relevant value.
+
+| Key | Meaning |
+| --- | --- |
+| `socket` | Absolute path of the Unix socket the bridge listens on. |
+| `log_dir` | Absolute directory for the JSON lines log (`bridge.jsonl`). |
+| `snapshot_file` | Absolute path of the GHOSTSNP snapshot the data channel replays. |
+| `allow_remote_host` | Non-empty list of remote IP literals an admitted ssh login may come from. |
+| `live_scope_timeout_secs` | Seconds the live-session-scope check may wait for one connection (at least 1). |
+| `pohunek_socket` | Pohunek daemon socket, or `auto` (the default) for `$XDG_RUNTIME_DIR/pohunek/daemon.sock`. |
+| `fake` | `true` answers with the fixed spike session instead of Pohunek. A development aid; a deployment leaves it `false`. |
+
+### Enable it (owner)
+
+The unit is written next to the config. An agent never enables or starts it; the
+owner runs:
+
+```sh
+systemctl --user link ~/.config/pohunek-rex-host/pohunek-rex-host.service
+systemctl --user daemon-reload
+systemctl --user enable --now pohunek-rex-host.service
+```
+
+### Check it
+
+```sh
+target/release/pohunek-rex-host doctor --config ~/.config/pohunek-rex-host/config.toml
+```
+
+`doctor` reports each check as an `ok` or `fail` line with a reason: the config,
+the backend it selects (`fake = true` fails), the socket and its private
+directory, the snapshot, a reach of the Pohunek daemon, the API revision
+`install` recorded from the lab server against the one the bridge serves, and
+the admission preconditions (`libsystemd.so.0` loadable, the allowlist non-empty
+and canonical). It exits non-zero when any check fails.
+
+### Rex.app host entry
+
+On the Mac, add the bridge as a Rex host through the CLI the app bundles:
+
+```sh
+"/Users/<you>/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex" \
+    hosts add pohunek ssh://<user>@<host>:<port>/run/user/1000/pohunek-rex/bridge.sock
+```
+
+The path after the port is the socket on the Linux host. `rex hosts check` must
+show `pohunek` as `reachable`; opening it in Rex.app lists the Pohunek roots as
+sessions.
+
 ## Rex host spike
 
 `crates/pohunek-rex-host` is the spike that serves Pohunek sessions through the
 Rex host protocol, so a Rex server can list and attach them without the Lua
-module. It is not published and not part of the install above; what it proved,
-how to run its gates and what is still open is in
-[docs/spike-d.md](docs/spike-d.md).
+module. The deployment above is built on it; what it proved, how to run its
+gates and what is still open is in [docs/spike-d.md](docs/spike-d.md).
