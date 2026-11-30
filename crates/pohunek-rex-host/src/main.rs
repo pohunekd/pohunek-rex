@@ -7,6 +7,9 @@
 //! Unix socket with a fixed fake session (G1) or with real Pohunek sessions
 //! (G2, G3).
 
+// `pub` keeps the pure decision core reachable in intermediate commits that
+// wire it later; the table tests use it directly.
+pub mod admission;
 mod backend;
 mod bridge;
 mod cli;
@@ -16,7 +19,7 @@ mod ids;
 mod log;
 mod probe;
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use clap::Parser;
 
 use crate::cli::{Cli, Command};
@@ -48,7 +51,18 @@ async fn main() -> Result<()> {
             fake,
             snapshot_file,
             exec,
+            allow_remote_host,
+            live_scope_timeout,
         } => {
+            // Fail fast at start: the allowlist is the gate's only source of
+            // admitted hosts, and a value that is not an IP literal must stop
+            // the bridge before it binds anything.
+            let allow_remote_hosts = admission::parse_allowlist(&allow_remote_host)?;
+            if live_scope_timeout == 0 {
+                bail!(
+                    "--live-scope-timeout must be at least 1 second; a zero bound would refuse every admissible peer"
+                );
+            }
             bridge::run(bridge::Options {
                 listen,
                 log_file,
@@ -56,6 +70,8 @@ async fn main() -> Result<()> {
                 fake,
                 snapshot_file,
                 exec,
+                allow_remote_hosts,
+                live_scope_timeout: std::time::Duration::from_secs(live_scope_timeout),
             })
             .await
         }

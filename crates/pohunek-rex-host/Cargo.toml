@@ -20,6 +20,7 @@ http = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
+libc = "0.2.191"
 pohunek-client = { git = "https://github.com/zajca/pohunek", tag = "v0.45.0" }
 pohunek-protocol = { git = "https://github.com/zajca/pohunek", tag = "v0.45.0" }
 pohunek-rex = { path = "../pohunek-rex" }

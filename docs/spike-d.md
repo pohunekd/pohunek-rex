@@ -241,6 +241,25 @@ of the check that shipped with the spike:
   bridge advertises no `admission` for its listener and does not have one
   (see the confused-deputy risk below).
 
+**Slice 1 of phase 2 closed the rights part of this.** The bridge now runs an
+admission gate in front of every accepted connection, control and data alike,
+and decides it before the first byte: the peer must be the owner's uid inside a
+logind session scope that logind attests as an sshd login from an allowlisted
+remote address, and the scope must hold no live Pohunek session. A local peer
+is refused with a logged reason, and the refused Rex methods answer with an
+explicit error instead of `method_not_found`. The spike's `serve` commands
+below therefore need `--allow-remote-host` and `--live-scope-timeout` now, and
+their local clients are refused; the README and the deployment documentation
+are slice 2.
+
+**Known limit.** A process forked by a long-lived server (tmux, screen, a
+`nohup`'d job with a command channel) that was born inside an admitted ssh
+login scope inherits that scope's logind record: it is admitted, and it stays
+admitted after the login is torn down, because `KillUserProcesses=no` leaves
+the scope in `State=closing` and the gate checks neither the session state nor
+the scope's leader. Slice 2 considers refusing logind state `closing` after a
+live Rex ssh login has been measured to pick the right threshold.
+
 ## Risks
 
 | Risk | What the spike showed | Mitigation |

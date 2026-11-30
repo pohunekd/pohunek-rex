@@ -6,6 +6,8 @@
 //! never are.
 
 use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -26,13 +28,14 @@ use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::UnixListener;
+use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
 
+use crate::admission::{self, Gate, Refusal, ScopeId};
 use crate::backend::pohunek::Pohunek;
 use crate::backend::{fake, Backend, Model, RexError, RexResult, Source, TERMINAL_CREATOR};
 use crate::ghostsnap::Snapshot;
@@ -59,6 +62,11 @@ pub struct Options {
     pub fake: bool,
     pub snapshot_file: Option<PathBuf>,
     pub exec: Vec<String>,
+    /// The allowlisted remote addresses of the admission gate. Required: the
+    /// CLI refuses to start `serve` without one.
+    pub allow_remote_hosts: Vec<IpAddr>,
+    /// The bound on the live-session-scope check of one connection.
+    pub live_scope_timeout: Duration,
 }
 
 /// The state every connection shares.
@@ -80,6 +88,12 @@ pub struct Inner {
     instance_id: String,
     started_at: String,
     listen: PathBuf,
+    /// The admission gate. Every accepted connection, control and data
+    /// alike, is decided here before its first byte, and the gate cannot be
+    /// switched off.
+    admission: Gate,
+    /// The bound on the live-session-scope check of one connection.
+    live_scope_timeout: Duration,
 }
 
 struct Ticket {
@@ -235,6 +249,18 @@ pub async fn run(options: Options) -> Result<()> {
         Backend::Pohunek(Pohunek::new(socket))
     };
 
+    let admission = Gate::new(options.allow_remote_hosts.clone())
+        .context("failed to build the admission gate")?;
+    tracing::info!(
+        event = "admission.ready",
+        enforce = true,
+        bridge_uid = admission.bridge_uid(),
+        allow_remote_hosts = ?admission.allow_remote_hosts(),
+        own_addresses = ?admission.host_addresses(),
+        logind = admission.logind_available(),
+        "admission gate ready"
+    );
+
     let inner = Arc::new(Inner {
         backend,
         snapshot,
@@ -248,6 +274,8 @@ pub async fn run(options: Options) -> Result<()> {
         instance_id: random_uuid_like(),
         started_at: rfc3339(SystemTime::now()),
         listen: options.listen.clone(),
+        admission,
+        live_scope_timeout: options.live_scope_timeout,
     });
 
     let listener = bind(&options.listen)?;
@@ -347,6 +375,14 @@ async fn accept_loop(inner: Arc<Inner>, listener: UnixListener) -> Result<()> {
         let (stream, _) = listener.accept().await.context("accept failed")?;
         let inner = inner.clone();
         tokio::spawn(async move {
+            // Admission runs before the first byte is read, on every accepted
+            // connection, control and data alike, and on every path
+            // (`/api/help` and `/llms.txt` included). A refused connection is
+            // dropped with nothing read from it.
+            let stream = match admit_connection(&inner, stream).await {
+                Ok(stream) => stream,
+                Err(()) => return,
+            };
             let io = TokioIo::new(stream);
             let service = service_fn(move |request| {
                 let inner = inner.clone();
@@ -382,6 +418,197 @@ async fn run_exec(argv: &[String]) -> Result<()> {
         Some(code) => bail!("{program} exited with {code}"),
         None => bail!("{program} ended without an exit code"),
     }
+}
+
+/// Run the admission gate on an accepted connection, before its first byte:
+/// capture the peer, decide the captured facts, and only for an otherwise
+/// admissible peer gather the live session scopes under the configured bound,
+/// then decide once more. On refusal (or a capture failure) the reason and
+/// the peer pid go into the log and the connection is dropped without reading
+/// anything.
+async fn admit_connection(inner: &Inner, stream: UnixStream) -> Result<UnixStream, ()> {
+    let peer = match inner.admission.capture(stream.as_raw_fd()) {
+        Ok(peer) => peer,
+        Err(refusal) => {
+            log_refusal(&refusal);
+            return Err(());
+        }
+    };
+    // The captured facts (uid, cgroup, logind, allowlist, loopback, own
+    // addresses) are enough to refuse a local or foreign peer, so a refused
+    // peer never triggers the daemon call the scope check needs.
+    if let Err(refusal) = inner.admission.decide_before_live_check(&peer) {
+        log_refusal(&refusal);
+        return Err(());
+    }
+    let scopes =
+        match tokio::time::timeout(inner.live_scope_timeout, live_session_scopes(inner)).await {
+            Ok(Ok(scopes)) => scopes,
+            Ok(Err(error)) => {
+                log_refusal_raw(
+                    Some(peer.pid),
+                    "live_scopes_unavailable",
+                    &error.to_string(),
+                );
+                return Err(());
+            }
+            Err(_) => {
+                // The scope check has a bound and the bound is part of the
+                // admission precondition: an unanswered check refuses.
+                log_refusal(&Refusal::Reason {
+                    pid: peer.pid,
+                    reason: admission::RefuseReason::LiveScopesTimedOut,
+                });
+                return Err(());
+            }
+        };
+    match inner.admission.decide(&peer, &scopes) {
+        Ok(()) => {
+            tracing::debug!(
+                event = "admission.admit",
+                peer_pid = peer.pid,
+                peer_uid = peer.uid,
+                "connection admitted"
+            );
+            Ok(stream)
+        }
+        Err(refusal) => {
+            log_refusal(&refusal);
+            Err(())
+        }
+    }
+}
+
+/// The session scopes that hold a live Pohunek session, from the pids the
+/// backend reports. The backend call fails closed: when the daemon cannot be
+/// reached, the scopes are unknown and the gate refuses the peer.
+async fn live_session_scopes(inner: &Inner) -> anyhow::Result<Vec<ScopeId>> {
+    let pids = inner
+        .backend
+        .live_session_pids()
+        .await
+        .map_err(|error| anyhow::anyhow!(error.message))?;
+    Ok(admission::live_session_scopes(&pids)?)
+}
+
+/// One refusal log line, with the peer pid (when it is known) and the reason,
+/// never a payload.
+fn log_refusal_raw(peer_pid: Option<u32>, reason: &str, detail: &str) {
+    tracing::info!(
+        event = "admission.refuse",
+        peer_pid,
+        reason,
+        detail,
+        "bridge refused the peer"
+    );
+}
+
+/// The refusal log line for a decided or captured refusal.
+fn log_refusal(refusal: &Refusal) {
+    match refusal {
+        Refusal::Reason { pid, reason } => log_refusal_raw(Some(*pid), reason.as_str(), ""),
+        Refusal::Capture { pid, code, detail } => {
+            log_refusal_raw(pid.as_ref().copied(), code, detail);
+        }
+    }
+}
+
+/// Rex methods the bridge refuses with an explicit error. Derived from the
+/// method catalogue of the lab server's `/api/help` at API revision 24
+/// (captured with the `probe` client against a private `rex server run`; the
+/// captured document is not committed): every catalogue method the bridge
+/// does not serve, so a real Rex method beyond the small served surface
+/// answers `refused` instead of a confusing `method_not_found`. The whole
+/// `com.superlogical.fs.` prefix is refused with them: the fs block (`rex
+/// cp`) must not be driven through this bridge at all. Port forwards have no
+/// method in this revision, and a method that is in neither set stays
+/// `method_not_found`. The served terminal block methods (`title`, `pwd`,
+/// `program_status`, `process`, `set_theme`, `resize`, `size`, `format`,
+/// `write`) are not in the list: the `TERMINAL_CREATOR.` arm in
+/// `handle_request` serves them, so a client following `help.all` or
+/// `/api/help` can actually call them.
+fn is_refused_method(method: &str) -> bool {
+    const REFUSED: &[&str] = &[
+        "block.close",
+        "block.event",
+        "client.action",
+        "client.inspect",
+        "client.key",
+        "client.list",
+        "client.perform",
+        "client.reply",
+        "client.set_label",
+        "client.set_script",
+        "client.undo_close",
+        "com.superlogical.fs.download_begin",
+        "com.superlogical.fs.upload_begin",
+        "com.superlogical.onboarding.set_step",
+        "com.superlogical.onboarding.state",
+        "com.superlogical.terminal.blob_read",
+        "com.superlogical.terminal.clear",
+        "com.superlogical.terminal.clipboard_read",
+        "com.superlogical.terminal.download_begin",
+        "com.superlogical.terminal.input_mode",
+        "com.superlogical.terminal.list_dir",
+        "com.superlogical.terminal.modes",
+        "com.superlogical.terminal.ports",
+        "com.superlogical.terminal.program_resume_records",
+        "com.superlogical.terminal.reset",
+        "com.superlogical.terminal.upload_begin",
+        "com.superlogical.tunnel.info",
+        "focus_history.reverse",
+        "hosts.put",
+        "hosts.remove",
+        "server.apple.grant_file_access",
+        "server.apple.privacy_status",
+        "server.config_reload",
+        "server.status",
+        "server.stop",
+        "server.tailscale.disable",
+        "server.tailscale.enable",
+        "server.tailscale.login",
+        "server.tailscale.logout",
+        "server.tailscale.rename",
+        "server.whoami",
+        "session.attach_all",
+        "session.close_layer",
+        "session.close_window",
+        "session.create",
+        "session.destroy",
+        "session.detach",
+        "session.detach_block",
+        "session.disown_block",
+        "session.float_block",
+        "session.focus_block",
+        "session.focus_direction",
+        "session.focus_next_pane",
+        "session.focus_next_window",
+        "session.focus_previous_pane",
+        "session.focus_previous_window",
+        "session.focus_window",
+        "session.help",
+        "session.list_clients",
+        "session.lower_layer",
+        "session.move",
+        "session.move_block",
+        "session.move_window",
+        "session.new_block",
+        "session.new_layer",
+        "session.new_split",
+        "session.new_window",
+        "session.raise_layer",
+        "session.resize_layer",
+        "session.resize_pane",
+        "session.set_block_label",
+        "session.set_label",
+        "session.set_layer_state",
+        "session.set_window_label",
+        "session.swap_blocks",
+        "session.transfer_window",
+        "session.zoom_block",
+        "target.complete",
+    ];
+    REFUSED.contains(&method) || method.starts_with("com.superlogical.fs.")
 }
 
 /// Serve one HTTP request.
@@ -726,6 +953,12 @@ async fn handle_request(
     method: &str,
     payload: &Value,
 ) -> RexResult<Value> {
+    if is_refused_method(method) {
+        return Err(RexError::new(
+            "refused",
+            format!("{method} is refused by the bridge admission policy"),
+        ));
+    }
     match method {
         "help.all" => Ok(help::document()),
         "server.version" => Ok(json!({
@@ -1484,8 +1717,9 @@ fn server_status(inner: &Inner, session_count: usize) -> Value {
         "api_revision": API_REVISION,
         "api_min_revision": 0,
         "config": { "generation": 1, "hash": "" },
-        // `admission` is left out: the bridge answers on a 0600 socket and has
-        // no peer-credential check of its own to advertise.
+        // No `admission` key: the lab server's `server_status` (revision 24)
+        // carries none, so a Rex client never sees this shape and cannot
+        // start a client-side admission flow. The gate is always on.
         "listeners": [{
             "endpoint": format!("unix://{}", inner.listen.display()),
             "addresses": [inner.listen.display().to_string()],
@@ -1769,6 +2003,100 @@ mod tests {
             "a damaged file is an error, not a silent zero"
         );
         std::fs::remove_dir_all(&directory).expect("cleanup");
+    }
+
+    #[test]
+    fn the_refused_method_list_is_explicit_and_leaves_the_reads_alone() {
+        // The refused set, derived from the lab catalogue at revision 24: a
+        // representative sample of what an admitted ssh client must not drive.
+        for method in [
+            "session.create",
+            "session.destroy",
+            "session.new_block",
+            "session.new_split",
+            "session.new_window",
+            "session.new_layer",
+            "session.close_window",
+            "session.close_layer",
+            "session.move",
+            "session.move_block",
+            "session.swap_blocks",
+            "session.detach",
+            "session.detach_block",
+            "session.float_block",
+            "session.zoom_block",
+            "session.focus_block",
+            "session.focus_window",
+            "session.resize_layer",
+            "session.resize_pane",
+            "session.set_label",
+            "session.set_window_label",
+            "client.action",
+            "client.perform",
+            "client.reply",
+            "client.key",
+            "server.config_reload",
+            "server.stop",
+            "hosts.put",
+            "com.superlogical.fs.stat",
+            "com.superlogical.fs.mkdir",
+            // The unserved terminal block methods stay refused: the bridge
+            // has no handler for them, so an explicit error is better than
+            // `method_not_found`.
+            "com.superlogical.terminal.clear",
+            "com.superlogical.terminal.modes",
+            "com.superlogical.terminal.reset",
+            "com.superlogical.terminal.blob_read",
+        ] {
+            assert!(is_refused_method(method), "{method} must be refused");
+        }
+        for method in [
+            "help.all",
+            "server.version",
+            "hosts.list",
+            "client.keymap",
+            "session.list",
+            "session.bootstrap",
+            "session.attach",
+            "session.view",
+            "session.list_blocks",
+            "session.own_block",
+            "session.describe_block",
+            "block.method",
+            "block_creator.list",
+            "data.connect",
+            "target.resolve",
+            // The served terminal block methods (`handle_request`'s
+            // `TERMINAL_CREATOR.` arm): a client following `help.all` must be
+            // able to call them.
+            "com.superlogical.terminal.title",
+            "com.superlogical.terminal.pwd",
+            "com.superlogical.terminal.program_status",
+            "com.superlogical.terminal.process",
+            "com.superlogical.terminal.set_theme",
+            "com.superlogical.terminal.resize",
+            "com.superlogical.terminal.size",
+            "com.superlogical.terminal.format",
+            "com.superlogical.terminal.write",
+        ] {
+            assert!(
+                !is_refused_method(method),
+                "{method} is served, not refused"
+            );
+        }
+        for method in [
+            // Absent from the catalogue at revision 24: the design's
+            // shorthand for a new Rex tab (`window.create`) does not exist.
+            "window.create",
+            "session.close",
+            "session.kill",
+            "session.this_method_does_not_exist",
+        ] {
+            assert!(
+                !is_refused_method(method),
+                "{method} does not exist in the catalogue, so it stays method_not_found"
+            );
+        }
     }
 
     /// A client with two data connections on one block keeps the newer one when

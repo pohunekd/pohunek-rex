@@ -207,4 +207,14 @@ impl Backend {
             Self::Pohunek(pohunek) => pohunek.resize(session_id, block_id, cols, rows).await,
         }
     }
+
+    /// The pids of the live Pohunek sessions, for the admission gate's
+    /// shared-scope check. The fake session has no process, so fake mode
+    /// reports none.
+    pub async fn live_session_pids(&self) -> RexResult<Vec<u32>> {
+        match self {
+            Self::Fake(fake) => Ok(fake.live_session_pids()),
+            Self::Pohunek(pohunek) => pohunek.live_pids().await,
+        }
+    }
 }

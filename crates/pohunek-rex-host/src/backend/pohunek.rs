@@ -105,6 +105,22 @@ impl Pohunek {
         Ok(Inventory { sessions, sizes })
     }
 
+    /// The pids of the sessions the daemon reports, for the admission gate's
+    /// shared-scope check. Every listed pid counts regardless of session
+    /// state (a `Starting` or `Stopped` session may still have a process in
+    /// the scope); a process that is already gone is skipped anyway by the
+    /// caller.
+    pub async fn live_pids(&self) -> RexResult<Vec<u32>> {
+        let mut client = self.connect().await?;
+        let infos = client
+            .call::<SessionList>(SessionListParams {
+                filters: Vec::new(),
+            })
+            .await
+            .map_err(fail)?;
+        Ok(infos.into_iter().map(|info| info.pid).collect())
+    }
+
     /// The roots, which are the Rex sessions.
     pub async fn sessions(&self) -> RexResult<Vec<Entry>> {
         let inventory = self.inventory().await?;
