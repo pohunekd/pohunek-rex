@@ -15,6 +15,7 @@ mod backend;
 mod bridge;
 mod cli;
 mod config;
+mod doctor;
 mod ghostsnap;
 mod help;
 mod ids;
@@ -80,5 +81,6 @@ async fn main() -> Result<()> {
             })
             .await
         }
+        Command::Doctor { config } => doctor::run(&config).await,
     }
 }

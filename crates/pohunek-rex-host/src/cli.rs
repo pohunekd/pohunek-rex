@@ -89,4 +89,13 @@ pub enum Command {
         #[arg(long)]
         fake: bool,
     },
+
+    /// Check an installed deployment: the config, the socket, the snapshot, a
+    /// Pohunek daemon reach, the Rex API revision and the admission
+    /// preconditions. Exits non-zero when any check fails.
+    Doctor {
+        /// The config file written by `install`.
+        #[arg(long, value_name = "PATH")]
+        config: PathBuf,
+    },
 }

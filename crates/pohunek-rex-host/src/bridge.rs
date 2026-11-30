@@ -45,8 +45,8 @@ use crate::help;
 const CONTROL_SUBPROTOCOL: &str = "rex.control.v1";
 /// The terminal subprotocol of the Rex host protocol.
 const DATA_SUBPROTOCOL: &str = "rex.data.terminal.v1";
-/// The API revision the bridge speaks.
-const API_REVISION: u64 = 24;
+/// The API revision the bridge speaks. `doctor` reports it.
+pub(crate) const API_REVISION: u64 = 24;
 /// How long a data ticket stays valid.
 const TICKET_TTL: Duration = Duration::from_secs(60);
 /// The largest control message the bridge accepts or sends.
