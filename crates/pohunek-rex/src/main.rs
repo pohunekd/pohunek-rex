@@ -42,7 +42,9 @@ fn run() -> Result<()> {
     let pohunek = Pohunek::new(cli.pohunek_bin.clone());
     let output = match &cli.command {
         Command::Sessions => sessions(&pohunek)?,
+        Command::Tree => tree(&pohunek)?,
         Command::Open { session_id } => open(&pohunek, session_id)?,
+        Command::OpenTree { root_id } => open_tree(&pohunek, root_id)?,
         Command::Runtimes => runtimes(&pohunek)?,
         Command::Projects => projects(&pohunek)?,
         Command::Doctor => doctor(&pohunek, &cli.pohunek_bin),
@@ -83,16 +85,32 @@ fn sessions(pohunek: &Pohunek) -> Result<Value> {
     Ok(json!({ "title": title, "items": items }))
 }
 
-/// `{"ops": [...]}` for the Lua module to apply.
+/// `{"ops": [...]}` for the Lua module to apply, from any session of a tree.
 fn open(pohunek: &Pohunek, session_id: &str) -> Result<Value> {
     let rex_sessions = ops::parse_rex_sessions(&read_stdin()?)?;
     let sessions = list_sessions(pohunek)?;
-    let target = sessions
-        .iter()
-        .find(|session| session.id == session_id)
+    let nodes = tree::forest(&sessions);
+    let target = tree::node_of(&nodes, session_id)
         .with_context(|| format!("no Pohunek session with id {session_id}"))?;
-    let root = tree::root_of(&sessions, target);
-    Ok(json!({ "ops": [ops::open_root(root, &rex_sessions)] }))
+    Ok(json!({ "ops": ops::open_target(target.root(), target, &rex_sessions) }))
+}
+
+/// `{"ops": [...]}`: the root's session and a window per live descendant.
+fn open_tree(pohunek: &Pohunek, session_id: &str) -> Result<Value> {
+    let rex_sessions = ops::parse_rex_sessions(&read_stdin()?)?;
+    let sessions = list_sessions(pohunek)?;
+    let nodes = tree::forest(&sessions);
+    let root = tree::root_of(&nodes, session_id)
+        .with_context(|| format!("no Pohunek session with id {session_id}"))?;
+    Ok(json!({ "ops": ops::open_tree(root, &nodes, &rex_sessions) }))
+}
+
+/// `{"title": ..., "items": [...]}` of the whole tree.
+fn tree(pohunek: &Pohunek) -> Result<Value> {
+    let sessions = list_sessions(pohunek)?;
+    let nodes = tree::forest(&sessions);
+    let (title, items) = items::capped("tree", items::tree_items(&nodes));
+    Ok(json!({ "title": title, "items": items }))
 }
 
 /// The picker of installed runtimes: `pohunek host inspect local` reports them.

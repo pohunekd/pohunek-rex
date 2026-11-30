@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::model::Session;
+use crate::tree::Node;
 
 /// What an attach pane runs: `pohunek attach <id>`.
 ///
@@ -25,6 +26,28 @@ pub fn attach_argv(session: &Session) -> Vec<String> {
 pub fn session_label(root: &Session) -> String {
     format!("{} [{}]", root.display_name(), root.short_id())
 }
+
+/// The Rex label of a child window:
+/// `"<parent display name> › <child display name> [<child short id>]"`.
+pub fn child_label(parent: &Session, child: &Session) -> String {
+    format!(
+        "{} › {} [{}]",
+        parent.display_name(),
+        child.display_name(),
+        child.short_id()
+    )
+}
+
+/// The `rex_session_id` the module replaces with the id `session.create`
+/// answered, because that op has no id yet when this crate builds it.
+pub const CREATED: &str = "$created";
+
+/// The one `state` a session must have to get a window of its own.
+///
+/// `pohunek session list --json` reported `running`, `stopped` and `failed` on
+/// 2026-11-30 (34, 107 and 56 of 197 sessions), and only `running` is live; a
+/// value this list does not name is not live either.
+const LIVE_STATE: &str = "running";
 
 /// One step for the Lua module to apply.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -69,6 +92,52 @@ pub fn open_root(root: &Session, rex_sessions: &[RexSession]) -> Op {
     }
 }
 
+/// The ops that bring `root` and everything live under it into Rex: the root's
+/// session first, then one window per live descendant in tree order.
+///
+/// Every window of a descendant belongs to the root's Rex session, so its
+/// `rex_session_id` is [`CREATED`]; the module fills in the id of the session the
+/// first op just created or focused.
+pub fn open_tree(root: &Session, nodes: &[Node<'_>], rex_sessions: &[RexSession]) -> Vec<Op> {
+    let mut ops = vec![open_root(root, rex_sessions)];
+    for node in live_descendants(root, nodes) {
+        ops.push(window_op(root, node));
+    }
+    ops
+}
+
+/// The ops for `open <id>`: the root's session, then the target's own window
+/// when it is not the root.
+///
+/// A child attaches in its root's Rex session, with a label that names its
+/// parent, because one Pohunek tree is one Rex session.
+pub fn open_target(root: &Session, target: &Node<'_>, rex_sessions: &[RexSession]) -> Vec<Op> {
+    let mut ops = vec![open_root(root, rex_sessions)];
+    if target.session.state == LIVE_STATE && target.session.id != root.id {
+        ops.push(window_op(root, target));
+    }
+    ops
+}
+
+/// The window of one descendant: its `›` label and its attach command.
+fn window_op(root: &Session, node: &Node<'_>) -> Op {
+    Op::FocusOrNewWindow {
+        rex_session_id: CREATED.to_string(),
+        window_label: child_label(node.parent().unwrap_or(root), node.session),
+        argv: attach_argv(node.session),
+    }
+}
+
+/// The live sessions of `root`'s subtree, in tree order, without the root.
+fn live_descendants<'a>(root: &Session, nodes: &'a [Node<'a>]) -> Vec<&'a Node<'a>> {
+    nodes
+        .iter()
+        .filter(|node| {
+            node.depth > 0 && node.session.state == LIVE_STATE && node.root().id == root.id
+        })
+        .collect()
+}
+
 /// One Rex session, as `rex.call("session.list")` reports it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RexSession {
@@ -90,17 +159,19 @@ struct RawRexSession {
 /// Reads the payload Lua passes on stdin: `{"rex_sessions": <session.list>}`.
 ///
 /// The server answers `{"sessions": [{"session_id", "label"}]}`, as observed
-/// against Rex 0.1.0-preview.25; a bare array and an entry keyed `id` are
-/// accepted too, so a changed shape does not break `open`. Entries without an id
-/// are left out.
+/// against Rex 0.1.0-preview.25, and `{"sessions": {}}` when it has no sessions
+/// at all. A bare array and an entry keyed `id` are accepted too, so a changed
+/// shape does not break `open`. Entries without an id are left out.
 pub fn parse_rex_sessions(payload: &Value) -> Result<Vec<RexSession>> {
     let value = payload
         .get("rex_sessions")
         .context("stdin JSON has no \"rex_sessions\" key")?;
-    let entries = match value {
+    let entries: &[Value] = match value {
         Value::Array(entries) => entries,
         Value::Object(map) => match map.get("sessions") {
             Some(Value::Array(entries)) => entries,
+            // An empty server prints an empty object where it prints an array.
+            Some(Value::Object(empty)) if empty.is_empty() => &[],
             Some(other) => bail!("rex_sessions.sessions is {}, not an array", kind(other)),
             None => bail!("rex_sessions is an object without a \"sessions\" array"),
         },
