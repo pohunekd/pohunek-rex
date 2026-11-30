@@ -20,7 +20,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::fd::RawFd;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 
 /// The PAM service name an admitted session must carry: the peer logged in
 /// over ssh.
@@ -254,7 +254,9 @@ pub struct PeerCtx {
 }
 
 /// Why the peer could not be captured. Every failure fails closed: the
-/// connection is never admitted on a capture error.
+/// connection is never admitted on a capture error. The fields the refusal
+/// log needs are exposed through [`CaptureFailure::pid`], [`code`] and
+/// [`detail`]; the log never carries a payload.
 #[derive(Debug, Clone)]
 pub enum CaptureFailure {
     /// `SO_PEERCRED` could not be read; the peer pid is unknown.
@@ -286,6 +288,208 @@ pub enum CaptureFailure {
         /// The `errno` text.
         error: String,
     },
+}
+
+/// [`code`](CaptureFailure::code) for a `SO_PEERCRED` failure.
+const FAILURE_PEERCRED: &str = "peercred";
+/// [`code`](CaptureFailure::code) for a `SO_PEERPIDFD` failure.
+const FAILURE_PIDFD: &str = "pidfd";
+/// [`code`](CaptureFailure::code) for an exited peer.
+const FAILURE_EXITED: &str = "exited";
+/// [`code`](CaptureFailure::code) for a pidfd/pid mismatch.
+const FAILURE_PID_MISMATCH: &str = "pid_mismatch";
+/// [`code`](CaptureFailure::code) for an unreadable cgroup.
+const FAILURE_CGROUP: &str = "cgroup_unreadable";
+
+impl CaptureFailure {
+    /// The peer pid, when the credentials were read before the failure. A
+    /// `SO_PEERCRED` failure has none.
+    #[must_use]
+    pub fn pid(&self) -> Option<u32> {
+        match self {
+            Self::Peercred(_) => None,
+            Self::Pidfd { pid, .. }
+            | Self::Exited { pid }
+            | Self::PidMismatch { pid, .. }
+            | Self::Cgroup { pid, .. } => Some(*pid),
+        }
+    }
+
+    /// The stable log code for the failure.
+    #[must_use]
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Peercred(_) => FAILURE_PEERCRED,
+            Self::Pidfd { .. } => FAILURE_PIDFD,
+            Self::Exited { .. } => FAILURE_EXITED,
+            Self::PidMismatch { .. } => FAILURE_PID_MISMATCH,
+            Self::Cgroup { .. } => FAILURE_CGROUP,
+        }
+    }
+
+    /// The `errno` text for the failures that carry one.
+    #[must_use]
+    pub fn detail(&self) -> Option<&str> {
+        match self {
+            Self::Peercred(error) | Self::Pidfd { error, .. } | Self::Cgroup { error, .. } => {
+                Some(error)
+            }
+            Self::Exited { .. } | Self::PidMismatch { .. } => None,
+        }
+    }
+}
+
+/// The refusal of one connection, shaped for the refusal log: a decided
+/// reason, or a captured peer that could not be decided (fail closed).
+#[derive(Debug, Clone)]
+pub enum Refusal {
+    /// The pure decision refused the captured peer.
+    Reason {
+        /// The peer pid.
+        pid: u32,
+        /// Why it was refused.
+        reason: RefuseReason,
+    },
+    /// The peer could not be captured, so the connection fails closed.
+    Capture {
+        /// The peer pid, when it is known.
+        pid: Option<u32>,
+        /// The stable capture-failure code.
+        code: &'static str,
+        /// The failure detail, when there is one.
+        detail: String,
+    },
+}
+
+/// A live session whose cgroup could not be read; the shared-scope check
+/// fails closed on it.
+#[derive(Debug, Clone)]
+pub struct LiveScopeError {
+    /// The session pid.
+    pub pid: u32,
+    /// Why `/proc/<pid>/cgroup` could not be read.
+    pub error: String,
+}
+
+impl std::fmt::Display for LiveScopeError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "the session scopes are unknown: pid {} ({}); the gate fails closed",
+            self.pid, self.error
+        )
+    }
+}
+
+impl std::error::Error for LiveScopeError {}
+
+/// The session scopes that hold a live Pohunek session, from the session pids
+/// the backend reported. A session whose cgroup cannot be read fails the
+/// whole check closed: the gate cannot rule out that the peer shares that
+/// scope. A live session whose cgroup is not a logind session scope cannot be
+/// in the peer's scope, so it is skipped.
+pub fn live_session_scopes(pids: &[u32]) -> Result<Vec<ScopeId>, LiveScopeError> {
+    let mut scopes = Vec::new();
+    for &pid in pids {
+        match cgroup_path(pid) {
+            Ok(path) => {
+                if let Some(scope) = session_scope(&path) {
+                    scopes.push(scope);
+                }
+            }
+            Err(error) => {
+                return Err(LiveScopeError {
+                    pid,
+                    error: error.to_string(),
+                });
+            }
+        }
+    }
+    Ok(scopes)
+}
+
+/// The runtime admission gate: what the bridge needs to decide every accepted
+/// connection before its first byte. Built once at start, so the allowlist,
+/// the host addresses and the logind handle are fixed for the run.
+pub struct Gate {
+    bridge_uid: u32,
+    allow_remote_hosts: Vec<IpAddr>,
+    host_addresses: Vec<IpAddr>,
+    systemd: Option<Systemd>,
+}
+
+impl Gate {
+    /// Build the gate: the bridge owner's uid, the host's own addresses (fail
+    /// fast when they cannot be enumerated), the dlopen'd libsystemd (fail
+    /// closed later when it is missing) and the allowlist.
+    pub fn new(allow_remote_hosts: Vec<IpAddr>) -> Result<Gate> {
+        let host_addresses = host_addresses()
+            .context("failed to enumerate the host's own addresses for the admission gate")?;
+        // SAFETY: `geteuid` is a syscall the kernel answers without failure.
+        let bridge_uid = unsafe { libc::geteuid() } as u32;
+        let systemd = Systemd::load();
+        Ok(Gate {
+            bridge_uid,
+            allow_remote_hosts,
+            host_addresses,
+            systemd,
+        })
+    }
+
+    /// The bridge owner's uid.
+    #[must_use]
+    pub fn bridge_uid(&self) -> u32 {
+        self.bridge_uid
+    }
+
+    /// The allowlisted remote addresses.
+    #[must_use]
+    pub fn allow_remote_hosts(&self) -> &[IpAddr] {
+        &self.allow_remote_hosts
+    }
+
+    /// The host's own addresses, refused even when allowlisted.
+    #[must_use]
+    pub fn host_addresses(&self) -> &[IpAddr] {
+        &self.host_addresses
+    }
+
+    /// Whether logind lookups are available; `false` fails closed on every
+    /// session-scope peer.
+    #[must_use]
+    pub fn logind_available(&self) -> bool {
+        self.systemd.is_some()
+    }
+
+    /// Capture the peer of an accepted connection, before any byte is read. A
+    /// capture failure fails closed and carses the refusal log fields.
+    pub fn capture(&self, fd: RawFd) -> Result<PeerCtx, Refusal> {
+        capture(fd, self.systemd.as_ref()).map_err(|failure| Refusal::Capture {
+            pid: failure.pid(),
+            code: failure.code(),
+            detail: failure.detail().unwrap_or_default().to_owned(),
+        })
+    }
+
+    /// Decide an already captured peer against the allowlist, the host's own
+    /// addresses and the live session scopes the caller gathered.
+    pub fn decide(&self, peer: &PeerCtx, live_scopes: &[ScopeId]) -> Result<(), Refusal> {
+        match decide(&Decision {
+            bridge_uid: self.bridge_uid,
+            peer_uid: peer.uid,
+            cgroup: peer.cgroup_path.as_deref(),
+            logind: peer.logind.as_ref(),
+            allow_remote_hosts: &self.allow_remote_hosts,
+            host_addresses: &self.host_addresses,
+            live_session_scopes: live_scopes,
+        }) {
+            Verdict::Admit => Ok(()),
+            Verdict::Refuse(reason) => Err(Refusal::Reason {
+                pid: peer.pid,
+                reason,
+            }),
+        }
+    }
 }
 
 /// `SO_PEERCRED` as a `#[repr(C)]` struct.
@@ -641,8 +845,9 @@ pub fn host_addresses() -> std::io::Result<Vec<IpAddr>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        capture, decide, host_addresses, parse_allowlist, session_scope, CaptureFailure, Decision,
-        LogindRecord, RefuseReason, ScopeId, Systemd, Verdict, SSHD_SERVICE,
+        capture, decide, host_addresses, live_session_scopes, parse_allowlist, session_scope,
+        CaptureFailure, Decision, Gate, LiveScopeError, LogindRecord, RefuseReason, ScopeId,
+        Systemd, Verdict, SSHD_SERVICE,
     };
     use std::net::IpAddr;
 
@@ -938,6 +1143,47 @@ mod tests {
     fn fails_fast_without_values() {
         let values: Vec<String> = Vec::new();
         assert!(parse_allowlist(&values).is_err());
+    }
+
+    #[test]
+    fn live_scopes_fail_closed_on_an_unreadable_pid() {
+        // A pid that cannot exist has no `/proc/<pid>/cgroup`; the check must
+        // fail closed instead of guessing.
+        assert!(matches!(
+            live_session_scopes(&[u32::MAX]),
+            Err(LiveScopeError { pid, .. }) if pid == u32::MAX,
+        ));
+    }
+
+    #[test]
+    fn live_scopes_skip_non_session_cgroups() {
+        // A real pid's cgroup may or may not be a session scope; either way
+        // the function returns without error (readable cgroup) and maps the
+        // scope when there is one. This exercises the happy path against the
+        // running process.
+        let scopes = live_session_scopes(&[std::process::id()]).expect("self cgroup is readable");
+        for scope in scopes {
+            assert!(session_scope(&format!(
+                "/user.slice/user-{}.slice/session-{}.scope",
+                scope.user, scope.session
+            ))
+            .is_some());
+        }
+    }
+
+    #[test]
+    fn gate_captures_and_decides_a_peer() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixStream;
+
+        let gate = Gate::new(vec!["203.0.113.7".parse().expect("parse ip")]).expect("build gate");
+        let (a, _b) = UnixStream::pair().expect("socket pair");
+        let peer = gate.capture(a.as_raw_fd()).expect("capture the peer");
+        assert_eq!(peer.pid, std::process::id());
+        // The local peer is a worker unit (or not a session scope at all), so
+        // the gate refuses it; it never admits a local peer.
+        let refused = gate.decide(&peer, &[]);
+        assert!(refused.is_err());
     }
 
     #[test]

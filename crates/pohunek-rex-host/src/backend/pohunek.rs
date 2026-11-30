@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use pohunek_client::protocol::method::{SessionAttach, SessionList, SessionRead, SessionResize};
 use pohunek_client::protocol::{
     SessionAttachParams, SessionId, SessionListParams, SessionReadParams, SessionResizeParams,
-    TerminalDimensions,
+    SessionState, TerminalDimensions,
 };
 use pohunek_client::{attach_raw_local_with_options, Client, ClientOptions, OriginSource};
 use serde_json::{json, Value};
@@ -103,6 +103,24 @@ impl Pohunek {
             sessions.push(session);
         }
         Ok(Inventory { sessions, sizes })
+    }
+
+    /// The pids of the sessions the daemon reports as live, for the admission
+    /// gate's shared-scope check. A session whose process is starting or
+    /// running counts as live.
+    pub async fn live_pids(&self) -> RexResult<Vec<u32>> {
+        let mut client = self.connect().await?;
+        let infos = client
+            .call::<SessionList>(SessionListParams {
+                filters: Vec::new(),
+            })
+            .await
+            .map_err(fail)?;
+        Ok(infos
+            .into_iter()
+            .filter(|info| matches!(info.state, SessionState::Starting | SessionState::Running))
+            .map(|info| info.pid)
+            .collect())
     }
 
     /// The roots, which are the Rex sessions.

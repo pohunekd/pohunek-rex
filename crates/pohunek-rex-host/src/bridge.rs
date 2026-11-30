@@ -6,6 +6,8 @@
 //! never are.
 
 use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -26,13 +28,14 @@ use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::UnixListener;
+use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
 
+use crate::admission::{self, Gate, Refusal, ScopeId};
 use crate::backend::pohunek::Pohunek;
 use crate::backend::{fake, Backend, Model, RexError, RexResult, Source, TERMINAL_CREATOR};
 use crate::ghostsnap::Snapshot;
@@ -59,6 +62,9 @@ pub struct Options {
     pub fake: bool,
     pub snapshot_file: Option<PathBuf>,
     pub exec: Vec<String>,
+    /// The allowlisted remote addresses of the admission gate. Required: the
+    /// CLI refuses to start `serve` without one.
+    pub allow_remote_hosts: Vec<IpAddr>,
 }
 
 /// The state every connection shares.
@@ -80,6 +86,10 @@ pub struct Inner {
     instance_id: String,
     started_at: String,
     listen: PathBuf,
+    /// The admission gate. Every accepted connection, control and data
+    /// alike, is decided here before its first byte, and the gate cannot be
+    /// switched off.
+    admission: Gate,
 }
 
 struct Ticket {
@@ -235,6 +245,18 @@ pub async fn run(options: Options) -> Result<()> {
         Backend::Pohunek(Pohunek::new(socket))
     };
 
+    let admission = Gate::new(options.allow_remote_hosts.clone())
+        .context("failed to build the admission gate")?;
+    tracing::info!(
+        event = "admission.ready",
+        enforce = true,
+        bridge_uid = admission.bridge_uid(),
+        allow_remote_hosts = ?admission.allow_remote_hosts(),
+        own_addresses = ?admission.host_addresses(),
+        logind = admission.logind_available(),
+        "admission gate ready"
+    );
+
     let inner = Arc::new(Inner {
         backend,
         snapshot,
@@ -248,6 +270,7 @@ pub async fn run(options: Options) -> Result<()> {
         instance_id: random_uuid_like(),
         started_at: rfc3339(SystemTime::now()),
         listen: options.listen.clone(),
+        admission,
     });
 
     let listener = bind(&options.listen)?;
@@ -347,6 +370,14 @@ async fn accept_loop(inner: Arc<Inner>, listener: UnixListener) -> Result<()> {
         let (stream, _) = listener.accept().await.context("accept failed")?;
         let inner = inner.clone();
         tokio::spawn(async move {
+            // Admission runs before the first byte is read, on every accepted
+            // connection, control and data alike, and on every path
+            // (`/api/help` and `/llms.txt` included). A refused connection is
+            // dropped with nothing read from it.
+            let stream = match admit_connection(&inner, stream).await {
+                Ok(stream) => stream,
+                Err(()) => return,
+            };
             let io = TokioIo::new(stream);
             let service = service_fn(move |request| {
                 let inner = inner.clone();
@@ -382,6 +413,120 @@ async fn run_exec(argv: &[String]) -> Result<()> {
         Some(code) => bail!("{program} exited with {code}"),
         None => bail!("{program} ended without an exit code"),
     }
+}
+
+/// Run the admission gate on an accepted connection, before its first byte:
+/// capture the peer, gather the live session scopes and decide. On refusal
+/// (or a capture failure) the reason and the peer pid go into the log and the
+/// connection is dropped without reading anything.
+async fn admit_connection(inner: &Inner, stream: UnixStream) -> Result<UnixStream, ()> {
+    let peer = match inner.admission.capture(stream.as_raw_fd()) {
+        Ok(peer) => peer,
+        Err(refusal) => {
+            log_refusal(&refusal);
+            return Err(());
+        }
+    };
+    let scopes = match live_session_scopes(inner).await {
+        Ok(scopes) => scopes,
+        Err(error) => {
+            log_refusal_raw(
+                Some(peer.pid),
+                "live_scopes_unavailable",
+                &error.to_string(),
+            );
+            return Err(());
+        }
+    };
+    match inner.admission.decide(&peer, &scopes) {
+        Ok(()) => {
+            tracing::debug!(
+                event = "admission.admit",
+                peer_pid = peer.pid,
+                peer_uid = peer.uid,
+                "connection admitted"
+            );
+            Ok(stream)
+        }
+        Err(refusal) => {
+            log_refusal(&refusal);
+            Err(())
+        }
+    }
+}
+
+/// The session scopes that hold a live Pohunek session, from the pids the
+/// backend reports. The backend call fails closed: when the daemon cannot be
+/// reached, the scopes are unknown and the gate refuses the peer.
+async fn live_session_scopes(inner: &Inner) -> anyhow::Result<Vec<ScopeId>> {
+    let pids = inner
+        .backend
+        .live_session_pids()
+        .await
+        .map_err(|error| anyhow::anyhow!(error.message))?;
+    Ok(admission::live_session_scopes(&pids)?)
+}
+
+/// One refusal log line, with the peer pid (when it is known) and the reason,
+/// never a payload.
+fn log_refusal_raw(peer_pid: Option<u32>, reason: &str, detail: &str) {
+    tracing::info!(
+        event = "admission.refuse",
+        peer_pid,
+        reason,
+        detail,
+        "bridge refused the peer"
+    );
+}
+
+/// The refusal log line for a decided or captured refusal.
+fn log_refusal(refusal: &Refusal) {
+    match refusal {
+        Refusal::Reason { pid, reason } => log_refusal_raw(Some(*pid), reason.as_str(), ""),
+        Refusal::Capture { pid, code, detail } => {
+            log_refusal_raw(pid.as_ref().copied(), code, detail);
+        }
+    }
+}
+
+/// Rex methods the bridge refuses with an explicit error. These are the
+/// operations a real Rex host offers that an admitted ssh client must not
+/// drive: creating or destroying sessions, windows and blocks, closing, and
+/// reorganizing the tree, driving other clients, and the `fs` block (`rex
+/// cp`). The bridge answers them with its own error rather than
+/// `method_not_found`, so the policy is visible to the client. Port forwards
+/// have no method in this API revision; a method that does not exist stays
+/// `method_not_found`.
+fn is_refused_method(method: &str) -> bool {
+    const REFUSED: &[&str] = &[
+        "session.create",
+        "session.destroy",
+        "session.new_block",
+        "session.new_split",
+        "session.new_window",
+        "session.new_layer",
+        "window.create",
+        "session.close_window",
+        "session.close_layer",
+        "session.move",
+        "session.move_block",
+        "session.move_window",
+        "session.transfer_window",
+        "session.swap_blocks",
+        "session.detach_block",
+        "session.float_block",
+        "session.resize_layer",
+        "session.resize_pane",
+        "session.set_block_label",
+        "session.set_label",
+        "session.set_window_label",
+        "session.set_layer_state",
+        "session.zoom_block",
+        "client.perform",
+        "client.reply",
+        "server.config_reload",
+    ];
+    REFUSED.contains(&method) || method.starts_with("com.superlogical.fs.")
 }
 
 /// Serve one HTTP request.
@@ -726,6 +871,12 @@ async fn handle_request(
     method: &str,
     payload: &Value,
 ) -> RexResult<Value> {
+    if is_refused_method(method) {
+        return Err(RexError::new(
+            "refused",
+            format!("{method} is refused by the bridge admission policy"),
+        ));
+    }
     match method {
         "help.all" => Ok(help::document()),
         "server.version" => Ok(json!({
@@ -1484,8 +1635,18 @@ fn server_status(inner: &Inner, session_count: usize) -> Value {
         "api_revision": API_REVISION,
         "api_min_revision": 0,
         "config": { "generation": 1, "hash": "" },
-        // `admission` is left out: the bridge answers on a 0600 socket and has
-        // no peer-credential check of its own to advertise.
+        // The admission gate is always on: it decides every connection before
+        // its first byte and cannot be switched off.
+        "admission": {
+            "enabled": true,
+            "mode": "sshd-login-only",
+            "allow_remote_hosts": inner
+                .admission
+                .allow_remote_hosts()
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<String>>(),
+        },
         "listeners": [{
             "endpoint": format!("unix://{}", inner.listen.display()),
             "addresses": [inner.listen.display().to_string()],

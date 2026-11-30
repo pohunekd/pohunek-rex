@@ -51,7 +51,12 @@ async fn main() -> Result<()> {
             fake,
             snapshot_file,
             exec,
+            allow_remote_host,
         } => {
+            // Fail fast at start: the allowlist is the gate's only source of
+            // admitted hosts, and a value that is not an IP literal must stop
+            // the bridge before it binds anything.
+            let allow_remote_hosts = admission::parse_allowlist(&allow_remote_host)?;
             bridge::run(bridge::Options {
                 listen,
                 log_file,
@@ -59,6 +64,7 @@ async fn main() -> Result<()> {
                 fake,
                 snapshot_file,
                 exec,
+                allow_remote_hosts,
             })
             .await
         }

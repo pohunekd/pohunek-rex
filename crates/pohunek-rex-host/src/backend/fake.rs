@@ -49,6 +49,12 @@ impl Fake {
         }]
     }
 
+    /// The fake session has no process: no live Pohunek session blocks the
+    /// admission gate's shared-scope check in fake mode.
+    pub fn live_session_pids(&self) -> Vec<u32> {
+        Vec::new()
+    }
+
     pub fn model(&self, session_id: &str) -> RexResult<Model> {
         self.check_session(session_id)?;
         Ok(Model {

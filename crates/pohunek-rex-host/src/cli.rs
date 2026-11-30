@@ -68,5 +68,12 @@ pub enum Command {
         /// `--` is the command; the spike uses it for the manual checks.
         #[arg(last = true, value_name = "ARGV")]
         exec: Vec<String>,
+
+        /// Remote address an admitted ssh login may come from, as an IP
+        /// literal. Repeat for more than one. Required: the allowlist is the
+        /// admission gate's only source of admitted hosts, and the bridge
+        /// fails at start without it.
+        #[arg(long, value_name = "ADDR", required = true)]
+        allow_remote_host: Vec<String>,
     },
 }
