@@ -63,6 +63,15 @@ pub async fn run(
             (session_id, true)
         }
     };
+    let attached = control
+        .request("session.attach", json!({ "session_id": session_id }))
+        .await?;
+    tracing::info!(
+        event = "probe.attach",
+        bytes = attached.to_string().len(),
+        "attached"
+    );
+
     let blocks = control
         .request("session.list_blocks", json!({ "session_id": session_id }))
         .await?;
@@ -79,20 +88,25 @@ pub async fn run(
     };
     tracing::info!(event = "probe.session", session_id = %session_id, block_id = %block_id, created, "session");
 
-    let attached = control
-        .request("session.attach", json!({ "session_id": session_id }))
-        .await?;
-    tracing::info!(
-        event = "probe.attach",
-        bytes = attached.to_string().len(),
-        "attached"
-    );
-
     let view = control
         .request("session.view", json!({ "session_id": session_id }))
         .await?;
     write_json(&out.join("session-view.json"), &view)?;
     write_json(&out.join("session-list-blocks.json"), &blocks)?;
+
+    // The bootstrap response carries the server's `server_status` object, the
+    // shape the bridge's own bootstrap must match.
+    let bootstrap = control
+        .request(
+            "session.bootstrap",
+            json!({
+                "attach_session_ids": [],
+                "preferred_session_id": session_id,
+                "event_scope": "all",
+            }),
+        )
+        .await?;
+    write_json(&out.join("session-bootstrap.json"), &bootstrap)?;
 
     let connected = control
         .request(
