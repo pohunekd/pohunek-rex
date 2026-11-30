@@ -112,16 +112,27 @@ pub async fn run(options: Options) -> Result<()> {
         .validate()
         .context("the install arguments are not a valid config")?;
 
-    // The socket directory holds the bridge socket and, on this host, the lab
-    // server's socket while the snapshot is generated.
+    if layout.config.exists() {
+        bail!(
+            "{} already exists; install will not overwrite an existing config, move it aside first",
+            layout.config.display()
+        );
+    }
+
+    // The socket directory holds the bridge socket; the lab server's socket
+    // lives in its own scratch directory under `lab_root`.
     let socket_dir = layout
         .socket
         .parent()
         .context("the socket path has no parent directory")?;
     ensure_private_dir(socket_dir)?;
 
-    let snapshot = generate_snapshot(&layout, &options.rex).await?;
+    let (snapshot, api_revision) = generate_snapshot(&layout, &options.rex).await?;
     write_private_file(&layout.snapshot, &snapshot)?;
+    write_private_file(
+        &crate::config::api_revision_record(&layout.snapshot),
+        &render_api_revision(api_revision)?,
+    )?;
     write_config(&layout.config, &config)?;
     write_unit(&layout.unit, &layout.config)?;
 
@@ -129,8 +140,9 @@ pub async fn run(options: Options) -> Result<()> {
     Ok(())
 }
 
-/// Generate the snapshot with a private lab Rex server.
-async fn generate_snapshot(layout: &Layout, rex: &Path) -> Result<Vec<u8>> {
+/// Generate the snapshot with a private lab Rex server, and the API revision
+/// it reported.
+async fn generate_snapshot(layout: &Layout, rex: &Path) -> Result<(Vec<u8>, u64)> {
     let lab = layout.lab_root.join(format!("lab-{}", random_hex()));
     let lab_socket = lab.join("rex-lab.sock");
     let lab_state = lab.join("rex-state");
@@ -165,7 +177,8 @@ async fn generate_snapshot(layout: &Layout, rex: &Path) -> Result<Vec<u8>> {
         wait_for_socket(&lab_socket, &mut server, &log_path).await?;
         crate::probe::run(&lab_socket, &probe_out, None, None, None).await?;
         let frame = read_first_frame(&probe_out)?;
-        snapshot_from_frame(&frame)
+        let api_revision = read_api_revision(rex, &lab_socket)?;
+        snapshot_from_frame(&frame).map(|snapshot| (snapshot, api_revision))
     }
     .await;
     // Stop the lab server by its exact pid, then remove its scratch directory.
@@ -214,6 +227,53 @@ fn read_first_frame(probe_out: &Path) -> Result<Vec<u8>> {
     })
 }
 
+/// Ask the lab Rex client for the API revision its server reports, so `doctor`
+/// can check the revision the bridge serves.
+fn read_api_revision(rex: &Path, socket: &Path) -> Result<u64> {
+    let endpoint = format!("unix://{}", socket.display());
+    let output = std::process::Command::new(rex)
+        .arg("-S")
+        .arg(&endpoint)
+        .arg("server")
+        .arg("status")
+        .arg("--json")
+        .arg("--autostart=false")
+        .output()
+        .with_context(|| format!("failed to run {} server status", rex.display()))?;
+    if !output.status.success() {
+        bail!(
+            "{} server status exited with {}: {}",
+            rex.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    parse_api_revision(&output.stdout)
+}
+
+/// Read `api_revision` out of a `rex server status --json` result.
+fn parse_api_revision(status: &[u8]) -> Result<u64> {
+    let status: serde_json::Value =
+        serde_json::from_slice(status).context("rex server status --json did not print JSON")?;
+    match status
+        .get("api_revision")
+        .and_then(serde_json::Value::as_u64)
+    {
+        Some(revision) if revision > 0 => Ok(revision),
+        _ => bail!(
+            "rex server status reports no api_revision; the bridge cannot record the revision it must match"
+        ),
+    }
+}
+
+/// Render the API revision record that `doctor` reads back.
+fn render_api_revision(revision: u64) -> Result<Vec<u8>> {
+    let mut bytes = serde_json::to_vec_pretty(&serde_json::json!({ "api_revision": revision }))
+        .context("failed to render the API revision record")?;
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
 /// Cut the GHOSTSNP snapshot out of the first frame.
 fn snapshot_from_frame(frame: &[u8]) -> Result<Vec<u8>> {
     let parsed = Snapshot::parse(frame).context("the probe's first frame is not a GHOSTSNP")?;
@@ -228,6 +288,11 @@ fn snapshot_from_frame(frame: &[u8]) -> Result<Vec<u8>> {
 
 /// Send SIGTERM to the lab server's exact pid, then wait, then kill it.
 fn stop_server(server: &mut std::process::Child, pid: u32) {
+    // If the wait for the socket already reaped the child, do not signal a pid
+    // this process no longer owns.
+    if let Ok(Some(_)) = server.try_wait() {
+        return;
+    }
     // SAFETY: `kill` is called with this process's own child pid and SIGTERM.
     unsafe {
         libc::kill(pid as libc::pid_t, libc::SIGTERM);
@@ -276,11 +341,19 @@ fn write_config(path: &Path, config: &Config) -> Result<()> {
 }
 
 /// Render the unit template with the real binary and config paths.
+///
+/// The paths are quoted, so a path with a space stays one argument to
+/// `ExecStart`.
+fn render_unit(binary: &Path, config: &Path) -> String {
+    UNIT_TEMPLATE
+        .replace("@BINARY@", &binary.to_string_lossy())
+        .replace("@CONFIG@", &config.to_string_lossy())
+}
+
+/// Write the rendered unit.
 fn write_unit(unit: &Path, config: &Path) -> Result<()> {
     let binary = std::env::current_exe().context("failed to find this binary")?;
-    let text = UNIT_TEMPLATE
-        .replace("@BINARY@", &binary.to_string_lossy())
-        .replace("@CONFIG@", &config.to_string_lossy());
+    let text = render_unit(&binary, config);
     if let Some(parent) = unit.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("failed to create {}", parent.display()))?;
@@ -294,6 +367,10 @@ fn print_summary(layout: &Layout, config: &Config) {
     println!("Installed:");
     println!("  config    {}", layout.config.display());
     println!("  snapshot  {}", layout.snapshot.display());
+    println!(
+        "  revision  {}",
+        crate::config::api_revision_record(&layout.snapshot).display()
+    );
     println!("  log dir   {}", layout.log_dir.display());
     println!("  socket    {}", layout.socket.display());
     println!("  unit      {}", layout.unit.display());
@@ -339,7 +416,7 @@ fn xdg_dir(env: &str, fallback: &str) -> Result<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::{snapshot_from_frame, Layout};
+    use super::{parse_api_revision, render_unit, snapshot_from_frame, Layout};
 
     #[test]
     fn a_non_ghostsnap_frame_is_refused() {
@@ -368,6 +445,40 @@ mod tests {
         assert_eq!(
             layout.socket,
             std::path::PathBuf::from("/run/user/1000/pohunek-rex/bridge.sock")
+        );
+    }
+
+    #[test]
+    fn the_unit_quotes_the_substituted_paths() {
+        let text = render_unit(
+            std::path::Path::new("/opt/pohunek rex/pohunek-rex-host"),
+            std::path::Path::new("/home/u/config.toml"),
+        );
+        assert!(
+            text.contains(
+                "ExecStart=\"/opt/pohunek rex/pohunek-rex-host\" serve --config \"/home/u/config.toml\""
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_missing_api_revision_is_refused() {
+        assert!(
+            parse_api_revision(br#"{"pid": 1}"#).is_err(),
+            "a missing revision is refused"
+        );
+        assert!(
+            parse_api_revision(b"not json").is_err(),
+            "non-JSON is refused"
+        );
+    }
+
+    #[test]
+    fn a_reported_api_revision_is_read() {
+        assert_eq!(
+            parse_api_revision(br#"{"api_revision": 24}"#).expect("read"),
+            24
         );
     }
 }

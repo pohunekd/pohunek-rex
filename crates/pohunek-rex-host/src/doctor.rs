@@ -1,10 +1,10 @@
 //! `doctor`: check an installed deployment.
 //!
 //! Every line is `ok` or `fail` with a reason. `doctor` exits non-zero when any
-//! check fails, so the owner and the unit's `ExecStartPre` can rely on it. The
-//! checks are the ones the running bridge needs: the config, the socket and its
-//! directory, the Rex-produced snapshot, a Pohunek daemon reach, the Rex API
-//! revision the bridge serves and the admission preconditions.
+//! check fails, so the owner can rely on it. The checks are the ones the
+//! running bridge needs: the config, the backend it selects, the socket and its
+//! directory, the Rex-produced snapshot, a Pohunek daemon reach, the API
+//! revision the lab server reported, and the admission preconditions.
 
 use std::path::Path;
 
@@ -41,17 +41,15 @@ pub async fn run(path: &Path) -> Result<()> {
         }
     };
 
+    report("backend", check_backend(&config));
     report("socket", check_socket(&config.socket));
     report("snapshot", check_snapshot(&config.snapshot_file));
     report("pohunekd", check_pohunekd(&config).await);
-    report(
-        "rex api",
-        Ok(format!("the bridge serves revision {API_REVISION}")),
-    );
+    report("rex api", check_rex_api(&config));
     report("admission", check_admission(&config));
 
     if failed > 0 {
-        return Err(anyhow!("{failed} of 6 checks failed"));
+        return Err(anyhow!("{failed} of 7 checks failed"));
     }
     println!();
     println!("ok: the deployment is ready");
@@ -101,6 +99,44 @@ fn check_snapshot(path: &Path) -> Check {
         snapshot.version,
         through.len(),
         bytes.len()
+    ))
+}
+
+/// The deployment serves real Pohunek sessions, not the fixed fake one.
+fn check_backend(config: &Config) -> Check {
+    if config.fake {
+        return Err(
+            "fake = true: the bridge serves the fixed spike session, not Pohunek".to_owned(),
+        );
+    }
+    Ok("fake = false: the bridge serves the Pohunek daemon's sessions".to_owned())
+}
+
+/// The API revision `install` recorded from the lab server matches the one the
+/// bridge serves.
+fn check_rex_api(config: &Config) -> Check {
+    let path = crate::config::api_revision_record(&config.snapshot_file);
+    let text = std::fs::read_to_string(&path).map_err(|error| {
+        format!(
+            "{}: {error}; run `install` to record the lab server's revision",
+            path.display()
+        )
+    })?;
+    let value: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|error| format!("{} is not JSON: {error}", path.display()))?;
+    let observed = value
+        .get("api_revision")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| format!("{} has no api_revision", path.display()))?;
+    if observed != API_REVISION {
+        return Err(format!(
+            "{} recorded revision {observed}, but the bridge serves revision {API_REVISION}",
+            path.display()
+        ));
+    }
+    Ok(format!(
+        "{} recorded revision {observed}, which the bridge serves",
+        path.display()
     ))
 }
 
@@ -169,6 +205,20 @@ fn check_admission(config: &Config) -> Check {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+
+    /// A config whose only interesting fields are the snapshot path and `fake`.
+    fn config_with(snapshot: PathBuf, fake: bool) -> Config {
+        Config {
+            socket: PathBuf::from("/run/user/1000/pohunek-rex/bridge.sock"),
+            log_dir: PathBuf::from("/state/logs"),
+            snapshot_file: snapshot,
+            allow_remote_host: vec!["203.0.113.7".to_owned()],
+            live_scope_timeout_secs: 5,
+            pohunek_socket: "auto".to_owned(),
+            fake,
+        }
+    }
 
     /// A unique path under the system temp directory.
     fn scratch(name: &str) -> std::path::PathBuf {
@@ -243,6 +293,48 @@ mod tests {
         let detail = check_snapshot(&path).expect("a finished snapshot parses");
         assert!(detail.contains("format version 1"), "{detail}");
         assert!(detail.contains("20 of 27 bytes to FINISH"), "{detail}");
+        std::fs::remove_dir_all(&dir).expect("clean up");
+    }
+
+    #[test]
+    fn a_fake_backend_fails_the_check() {
+        let error = check_backend(&config_with(
+            PathBuf::from("/state/snapshot.ghostsnap"),
+            true,
+        ))
+        .expect_err("fake is refused");
+        assert!(error.contains("fake"), "{error}");
+    }
+
+    #[test]
+    fn a_real_backend_passes_the_check() {
+        let detail = check_backend(&config_with(
+            PathBuf::from("/state/snapshot.ghostsnap"),
+            false,
+        ))
+        .expect("a real backend is fine");
+        assert!(detail.contains("Pohunek"), "{detail}");
+    }
+
+    #[test]
+    fn a_missing_api_revision_record_fails() {
+        let config = config_with(PathBuf::from("/state/snapshot.ghostsnap"), false);
+        let error = check_rex_api(&config).expect_err("no record");
+        assert!(error.contains("install"), "{error}");
+    }
+
+    #[test]
+    fn the_recorded_api_revision_is_compared_with_the_bridge() {
+        let dir = scratch("revision");
+        std::fs::create_dir_all(&dir).expect("scratch directory");
+        let snapshot = dir.join("snapshot.ghostsnap");
+        let record = crate::config::api_revision_record(&snapshot);
+        std::fs::write(&record, r#"{"api_revision": 24}"#).expect("write the record");
+        let detail = check_rex_api(&config_with(snapshot.clone(), false)).expect("a match");
+        assert!(detail.contains("24"), "{detail}");
+        std::fs::write(&record, r#"{"api_revision": 7}"#).expect("write the record");
+        let error = check_rex_api(&config_with(snapshot, false)).expect_err("a mismatch");
+        assert!(error.contains("7") && error.contains("24"), "{error}");
         std::fs::remove_dir_all(&dir).expect("clean up");
     }
 }

@@ -56,7 +56,7 @@ async fn main() -> Result<()> {
                 log_file: config.log_file(),
                 pohunek_socket: config.pohunek_socket.clone(),
                 fake: config.fake,
-                snapshot_file: Some(config.snapshot_file.clone()),
+                snapshot_file: config.snapshot_file.clone(),
                 exec,
                 allow_remote_hosts,
                 live_scope_timeout: config.live_scope_timeout(),

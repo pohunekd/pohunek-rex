@@ -60,7 +60,7 @@ pub struct Options {
     pub log_file: PathBuf,
     pub pohunek_socket: String,
     pub fake: bool,
-    pub snapshot_file: Option<PathBuf>,
+    pub snapshot_file: PathBuf,
     pub exec: Vec<String>,
     /// The allowlisted remote addresses of the admission gate. Required: the
     /// CLI refuses to start `serve` without one.
@@ -237,7 +237,7 @@ impl Inner {
 pub async fn run(options: Options) -> Result<()> {
     crate::log::init(&options.log_file)?;
 
-    let snapshot = load_snapshot(options.snapshot_file.as_deref())?;
+    let snapshot = load_snapshot(&options.snapshot_file)?;
     let revision_file = options.log_file.with_file_name("revision");
     let revision = read_revision(&revision_file)?;
 
@@ -1798,10 +1798,7 @@ fn write_revision(path: &Path, value: u64) -> Result<()> {
 }
 
 /// Load the captured snapshot and cut it at its FINISH record.
-fn load_snapshot(path: Option<&Path>) -> Result<Vec<u8>> {
-    let Some(path) = path else {
-        bail!("--snapshot-file is required: the bridge never builds a GHOSTSNP snapshot");
-    };
+fn load_snapshot(path: &Path) -> Result<Vec<u8>> {
     let bytes = std::fs::read(path)
         .with_context(|| format!("failed to read the snapshot {}", path.display()))?;
     let snapshot = Snapshot::parse(&bytes)

@@ -58,6 +58,17 @@ pub fn runtime_socket_dir() -> Option<PathBuf> {
         .map(|runtime| Path::new(&runtime).join("pohunek-rex"))
 }
 
+/// The record of the lab Rex binary's API revision, beside the snapshot.
+///
+/// `install` writes the revision `rex server status --json` reports (the lab
+/// binary's compiled-in revision; the control method `server.status` alone
+/// omits it on `0.1.0-preview.25`); `doctor` reads it back and compares it with
+/// the revision the bridge compiles in, so the api check can fail.
+#[must_use]
+pub fn api_revision_record(snapshot_file: &Path) -> PathBuf {
+    snapshot_file.with_extension("api-revision.json")
+}
+
 impl Config {
     /// Read, parse and validate the configuration file at `path`.
     ///
@@ -131,7 +142,8 @@ fn require_absolute(key: &str, path: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::Config;
+    use super::{api_revision_record, Config};
+    use std::path::Path;
     use std::path::PathBuf;
 
     fn base() -> Config {
@@ -234,5 +246,13 @@ mod tests {
     #[test]
     fn auto_pohunek_socket_is_accepted() {
         assert!(parse(&base().to_toml().expect("render")).is_ok());
+    }
+
+    #[test]
+    fn the_api_revision_record_sits_beside_the_snapshot() {
+        assert_eq!(
+            api_revision_record(Path::new("/state/snapshot.ghostsnap")),
+            PathBuf::from("/state/snapshot.api-revision.json")
+        );
     }
 }
