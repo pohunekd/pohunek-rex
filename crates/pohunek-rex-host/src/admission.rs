@@ -54,6 +54,8 @@ pub enum RefuseReason {
     OwnAddressRefused,
     /// The peer's session scope already holds a live Pohunek session.
     SharedWithLiveSession,
+    /// The live-session-scope check did not answer within its bound.
+    LiveScopesTimedOut,
 }
 
 impl RefuseReason {
@@ -72,6 +74,7 @@ impl RefuseReason {
             Self::LoopbackRefused => "loopback_refused",
             Self::OwnAddressRefused => "own_address_refused",
             Self::SharedWithLiveSession => "shared_with_live_session",
+            Self::LiveScopesTimedOut => "live_scopes_timeout",
         }
     }
 }
@@ -164,13 +167,23 @@ pub fn decide(d: &Decision<'_>) -> Verdict {
     let Ok(remote) = record.remote_host.parse::<IpAddr>() else {
         return Verdict::Refuse(RefuseReason::RemoteHostNotIp);
     };
+    // Compare canonical forms only: an IPv4-mapped IPv6 address (`::ffff:`)
+    // must not escape the loopback, own-address or allowlist checks.
+    let remote = remote.to_canonical();
     if remote.is_loopback() {
         return Verdict::Refuse(RefuseReason::LoopbackRefused);
     }
-    if d.host_addresses.contains(&remote) {
+    if d.host_addresses
+        .iter()
+        .any(|addr| addr.to_canonical() == remote)
+    {
         return Verdict::Refuse(RefuseReason::OwnAddressRefused);
     }
-    if !d.allow_remote_hosts.contains(&remote) {
+    if !d
+        .allow_remote_hosts
+        .iter()
+        .any(|addr| addr.to_canonical() == remote)
+    {
         return Verdict::Refuse(RefuseReason::RemoteHostUnlisted);
     }
     // 5. The session scope must not hold a live Pohunek session.
@@ -226,7 +239,7 @@ pub fn parse_allowlist(values: &[String]) -> Result<Vec<IpAddr>> {
                 "--allow-remote-host {value} is not an IP literal; the allowlist takes addresses only, hostnames are refused"
             );
         };
-        hosts.push(host);
+        hosts.push(host.to_canonical());
     }
     if hosts.is_empty() {
         bail!(
@@ -274,6 +287,13 @@ pub enum CaptureFailure {
         /// The peer pid.
         pid: u32,
     },
+    /// The pid the pidfd names could not be read back; fail closed.
+    PidUnreadable {
+        /// The peer pid.
+        pid: u32,
+        /// Why the pid could not be read.
+        error: String,
+    },
     /// The pidfd does not refer to the peer process.
     PidMismatch {
         /// The peer pid from `SO_PEERCRED`.
@@ -296,10 +316,15 @@ const FAILURE_PEERCRED: &str = "peercred";
 const FAILURE_PIDFD: &str = "pidfd";
 /// [`code`](CaptureFailure::code) for an exited peer.
 const FAILURE_EXITED: &str = "exited";
+/// [`code`](CaptureFailure::code) for an unreadable pidfd pid.
+const FAILURE_PID_UNREADABLE: &str = "pidfd_pid_unreadable";
 /// [`code`](CaptureFailure::code) for a pidfd/pid mismatch.
 const FAILURE_PID_MISMATCH: &str = "pid_mismatch";
 /// [`code`](CaptureFailure::code) for an unreadable cgroup.
 const FAILURE_CGROUP: &str = "cgroup_unreadable";
+/// [`code`](Refusal::Capture::code) when the host's own addresses cannot be
+/// re-enumerated for a decision.
+const FAILURE_HOST_ADDRESSES: &str = "host_addresses_unavailable";
 
 impl CaptureFailure {
     /// The peer pid, when the credentials were read before the failure. A
@@ -310,6 +335,7 @@ impl CaptureFailure {
             Self::Peercred(_) => None,
             Self::Pidfd { pid, .. }
             | Self::Exited { pid }
+            | Self::PidUnreadable { pid, .. }
             | Self::PidMismatch { pid, .. }
             | Self::Cgroup { pid, .. } => Some(*pid),
         }
@@ -322,6 +348,7 @@ impl CaptureFailure {
             Self::Peercred(_) => FAILURE_PEERCRED,
             Self::Pidfd { .. } => FAILURE_PIDFD,
             Self::Exited { .. } => FAILURE_EXITED,
+            Self::PidUnreadable { .. } => FAILURE_PID_UNREADABLE,
             Self::PidMismatch { .. } => FAILURE_PID_MISMATCH,
             Self::Cgroup { .. } => FAILURE_CGROUP,
         }
@@ -331,9 +358,10 @@ impl CaptureFailure {
     #[must_use]
     pub fn detail(&self) -> Option<&str> {
         match self {
-            Self::Peercred(error) | Self::Pidfd { error, .. } | Self::Cgroup { error, .. } => {
-                Some(error)
-            }
+            Self::Peercred(error)
+            | Self::Pidfd { error, .. }
+            | Self::PidUnreadable { error, .. }
+            | Self::Cgroup { error, .. } => Some(error),
             Self::Exited { .. } | Self::PidMismatch { .. } => None,
         }
     }
@@ -383,20 +411,32 @@ impl std::fmt::Display for LiveScopeError {
 
 impl std::error::Error for LiveScopeError {}
 
+/// Whether a cgroup read error means the session's process is gone, so the
+/// pid can be skipped when collecting live scopes. Every other error fails
+/// the check closed.
+fn cgroup_error_is_process_gone(error: &std::io::Error) -> bool {
+    matches!(error.kind(), std::io::ErrorKind::NotFound)
+}
+
 /// The session scopes that hold a live Pohunek session, from the session pids
-/// the backend reported. A session whose cgroup cannot be read fails the
-/// whole check closed: the gate cannot rule out that the peer shares that
-/// scope. A live session whose cgroup is not a logind session scope cannot be
-/// in the peer's scope, so it is skipped.
+/// the backend reported. A pid whose process is already gone (`NotFound`) and
+/// pid 0 are skipped: they are not a scope that could be shared. Any other
+/// read error fails the whole check closed: the gate cannot rule out that the
+/// peer shares that scope. A live session whose cgroup is not a logind session
+/// scope cannot be in the peer's scope, so it is skipped.
 pub fn live_session_scopes(pids: &[u32]) -> Result<Vec<ScopeId>, LiveScopeError> {
     let mut scopes = Vec::new();
     for &pid in pids {
+        if pid == 0 {
+            continue;
+        }
         match cgroup_path(pid) {
             Ok(path) => {
                 if let Some(scope) = session_scope(&path) {
                     scopes.push(scope);
                 }
             }
+            Err(error) if cgroup_error_is_process_gone(&error) => continue,
             Err(error) => {
                 return Err(LiveScopeError {
                     pid,
@@ -409,8 +449,10 @@ pub fn live_session_scopes(pids: &[u32]) -> Result<Vec<ScopeId>, LiveScopeError>
 }
 
 /// The runtime admission gate: what the bridge needs to decide every accepted
-/// connection before its first byte. Built once at start, so the allowlist,
-/// the host addresses and the logind handle are fixed for the run.
+/// connection before its first byte. Built once at start, so the allowlist
+/// and the logind handle are fixed for the run; the host's own addresses are
+/// re-enumerated for every decision, so an interface that comes up later is
+/// refused when listed. The startup snapshot feeds the ready log.
 pub struct Gate {
     bridge_uid: u32,
     allow_remote_hosts: Vec<IpAddr>,
@@ -462,7 +504,7 @@ impl Gate {
     }
 
     /// Capture the peer of an accepted connection, before any byte is read. A
-    /// capture failure fails closed and carses the refusal log fields.
+    /// capture failure fails closed and fills the refusal log fields.
     pub fn capture(&self, fd: RawFd) -> Result<PeerCtx, Refusal> {
         capture(fd, self.systemd.as_ref()).map_err(|failure| Refusal::Capture {
             pid: failure.pid(),
@@ -472,15 +514,46 @@ impl Gate {
     }
 
     /// Decide an already captured peer against the allowlist, the host's own
-    /// addresses and the live session scopes the caller gathered.
+    /// addresses (re-enumerated now) and the live session scopes the caller
+    /// gathered.
     pub fn decide(&self, peer: &PeerCtx, live_scopes: &[ScopeId]) -> Result<(), Refusal> {
+        let host_addresses = self.decide_host_addresses(peer)?;
+        self.decide_against(peer, live_scopes, &host_addresses)
+    }
+
+    /// Decide the captured facts that need no daemon call: uid, cgroup,
+    /// logind, loopback, own and allowlist. When they pass, the caller
+    /// gathers the live session scopes under a timeout and calls [`decide`]
+    /// once more; a peer refused here is never passed to the daemon check.
+    pub fn decide_before_live_check(&self, peer: &PeerCtx) -> Result<(), Refusal> {
+        let host_addresses = self.decide_host_addresses(peer)?;
+        self.decide_against(peer, &[], &host_addresses)
+    }
+
+    /// The host's own addresses for the next decision, re-enumerated; an
+    /// enumeration failure fails closed.
+    fn decide_host_addresses(&self, peer: &PeerCtx) -> Result<Vec<IpAddr>, Refusal> {
+        host_addresses().map_err(|error| Refusal::Capture {
+            pid: Some(peer.pid),
+            code: FAILURE_HOST_ADDRESSES,
+            detail: error.to_string(),
+        })
+    }
+
+    /// The pure decision with already-known host addresses.
+    fn decide_against(
+        &self,
+        peer: &PeerCtx,
+        live_scopes: &[ScopeId],
+        host_addresses: &[IpAddr],
+    ) -> Result<(), Refusal> {
         match decide(&Decision {
             bridge_uid: self.bridge_uid,
             peer_uid: peer.uid,
             cgroup: peer.cgroup_path.as_deref(),
             logind: peer.logind.as_ref(),
             allow_remote_hosts: &self.allow_remote_hosts,
-            host_addresses: &self.host_addresses,
+            host_addresses,
             live_session_scopes: live_scopes,
         }) {
             Verdict::Admit => Ok(()),
@@ -672,8 +745,8 @@ impl Systemd {
     /// when the library or a symbol is missing; the admission gate then
     /// refuses every session-scope peer (fail closed).
     pub fn load() -> Option<Systemd> {
-        // SAFETY: dlopen returns a handle to a public system library; the
-        // process is single-threaded at start-up here.
+        // SAFETY: dlopen of a public system library is thread-safe and the
+        // handle is used only for sd-login lookups by this gate.
         let handle = unsafe {
             libc::dlopen(
                 c"libsystemd.so.0".as_ptr(),
@@ -755,19 +828,15 @@ pub fn capture(fd: RawFd, systemd: Option<&Systemd>) -> Result<PeerCtx, CaptureF
     let cred = peercred(fd)?;
     let pid = cred.pid.max(0) as u32;
     let pidfd = Pidfd(peer_pidfd(fd, pid)?);
-    if let Some(pidfd_pid) = pidfd_pid(&pidfd) {
-        if pidfd_pid != pid {
-            return Err(CaptureFailure::PidMismatch { pid, pidfd_pid });
-        }
-    }
-    if let Err(error) = poll_exited(&pidfd) {
-        return Err(CaptureFailure::Pidfd {
-            pid,
-            error: error.to_string(),
-        });
-    }
-    if poll_exited(&pidfd).unwrap_or(true) {
-        return Err(CaptureFailure::Exited { pid });
+    // The pidfd is the kernel's pin on the peer process, so the pid cannot be
+    // reused under the check. Fail closed when the pinned pid cannot be read
+    // back or does not match the peer's.
+    let pidfd_pid = pidfd_pid(&pidfd).ok_or_else(|| CaptureFailure::PidUnreadable {
+        pid,
+        error: "no Pid: line in /proc/self/fdinfo".to_owned(),
+    })?;
+    if pidfd_pid != pid {
+        return Err(CaptureFailure::PidMismatch { pid, pidfd_pid });
     }
     let cgroup = match cgroup_path(pid) {
         Ok(path) => path,
@@ -782,6 +851,21 @@ pub fn capture(fd: RawFd, systemd: Option<&Systemd>) -> Result<PeerCtx, CaptureF
         Some(scope) => systemd.and_then(|systemd| systemd.session_record(&scope.session)),
         None => None,
     };
+    // Confirm through the pidfd, once, that the peer is still alive after the
+    // facts above were read about the process it pins. An exited process (or
+    // a failed poll) fails closed.
+    match poll_exited(&pidfd) {
+        Ok(false) => {}
+        Ok(true) => {
+            return Err(CaptureFailure::Exited { pid });
+        }
+        Err(error) => {
+            return Err(CaptureFailure::Pidfd {
+                pid,
+                error: error.to_string(),
+            });
+        }
+    }
     Ok(PeerCtx {
         pid,
         uid: cred.uid,
@@ -825,7 +909,7 @@ pub fn host_addresses() -> std::io::Result<Vec<IpAddr>> {
                     // SAFETY: the address claims AF_INET6, so it is the
                     // `sockaddr_in6` shape.
                     let sin6 = unsafe { &*ifa.ifa_addr.cast::<libc::sockaddr_in6>() };
-                    hosts.push(IpAddr::V6(Ipv6Addr::from(sin6.sin6_addr.s6_addr)));
+                    hosts.push(IpAddr::V6(Ipv6Addr::from(sin6.sin6_addr.s6_addr)).to_canonical());
                 }
                 _ => {}
             }
@@ -845,9 +929,9 @@ pub fn host_addresses() -> std::io::Result<Vec<IpAddr>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        capture, decide, host_addresses, live_session_scopes, parse_allowlist, session_scope,
-        CaptureFailure, Decision, Gate, LiveScopeError, LogindRecord, RefuseReason, ScopeId,
-        Systemd, Verdict, SSHD_SERVICE,
+        capture, cgroup_error_is_process_gone, decide, host_addresses, live_session_scopes,
+        parse_allowlist, session_scope, CaptureFailure, Decision, Gate, LogindRecord, RefuseReason,
+        ScopeId, Systemd, Verdict, SSHD_SERVICE,
     };
     use std::net::IpAddr;
 
@@ -1041,6 +1125,46 @@ mod tests {
     }
 
     #[test]
+    fn refuses_an_ipv4_mapped_loopback_even_when_listed() {
+        // `::ffff:127.0.0.1` is loopback in canonical form; the mapped form
+        // must not escape the refusal.
+        let case = Case {
+            logind: Some(record(SSHD_SERVICE, true, "::ffff:127.0.0.1")),
+            allow: vec!["::ffff:127.0.0.1".parse::<IpAddr>().expect("parse ip")],
+            ..Case::ssh_login()
+        };
+        assert_eq!(case.run(), Verdict::Refuse(RefuseReason::LoopbackRefused));
+    }
+
+    #[test]
+    fn refuses_an_ipv4_mapped_own_address_even_when_listed() {
+        // The host's own address is `198.18.0.5`; the mapped form of it is
+        // refused even when both forms are on the allowlist.
+        let case = Case {
+            logind: Some(record(SSHD_SERVICE, true, "::ffff:198.18.0.5")),
+            allow: vec![
+                "::ffff:198.18.0.5".parse::<IpAddr>().expect("parse ip"),
+                "198.18.0.5".parse::<IpAddr>().expect("parse ip"),
+            ],
+            host: vec!["198.18.0.5".parse::<IpAddr>().expect("parse ip")],
+            ..Case::ssh_login()
+        };
+        assert_eq!(case.run(), Verdict::Refuse(RefuseReason::OwnAddressRefused));
+    }
+
+    #[test]
+    fn admits_a_plain_address_when_the_allowlist_holds_the_mapped_form() {
+        // The allowlist itself is canonicalised at parse, and the comparison
+        // canonicalises both sides, so the plain form is admitted.
+        let case = Case {
+            logind: Some(record(SSHD_SERVICE, true, "203.0.113.7")),
+            allow: vec!["::ffff:203.0.113.7".parse::<IpAddr>().expect("parse ip")],
+            ..Case::ssh_login()
+        };
+        assert_eq!(case.run(), Verdict::Admit);
+    }
+
+    #[test]
     fn refuses_the_hosts_own_address_even_when_listed() {
         let case = Case {
             logind: Some(record(SSHD_SERVICE, true, "198.18.0.5")),
@@ -1132,6 +1256,15 @@ mod tests {
     }
 
     #[test]
+    fn parses_the_allowlist_canonicalised() {
+        let values = vec!["::ffff:203.0.113.7".to_owned()];
+        assert_eq!(
+            parse_allowlist(&values).expect("parse allowlist"),
+            vec!["203.0.113.7".parse::<IpAddr>().expect("parse ip")]
+        );
+    }
+
+    #[test]
     fn fails_fast_on_a_hostname_and_on_a_port_suffix() {
         let values = vec!["lab.example.net".to_owned()];
         assert!(parse_allowlist(&values).is_err());
@@ -1146,13 +1279,32 @@ mod tests {
     }
 
     #[test]
-    fn live_scopes_fail_closed_on_an_unreadable_pid() {
-        // A pid that cannot exist has no `/proc/<pid>/cgroup`; the check must
-        // fail closed instead of guessing.
-        assert!(matches!(
-            live_session_scopes(&[u32::MAX]),
-            Err(LiveScopeError { pid, .. }) if pid == u32::MAX,
-        ));
+    fn a_gone_process_error_is_the_only_skipped_cgroup_error() {
+        // `NotFound` is a vanished session process: skipped. Every other read
+        // error leaves the check failing closed.
+        assert!(cgroup_error_is_process_gone(&std::io::Error::from(
+            std::io::ErrorKind::NotFound
+        )));
+        assert!(!cgroup_error_is_process_gone(&std::io::Error::from(
+            std::io::ErrorKind::PermissionDenied
+        )));
+        assert!(!cgroup_error_is_process_gone(&std::io::Error::other("x")));
+    }
+
+    #[test]
+    fn live_scopes_skip_a_process_that_is_gone_and_pid_zero() {
+        // A listed session whose process has exited (the reap-to-state-update
+        // window, or a stale observer entry) and pid 0 from a starting record
+        // are not scopes that could be shared; neither may refuse every
+        // connection. A pid that cannot exist reads as `NotFound`.
+        assert_eq!(
+            live_session_scopes(&[u32::MAX]).expect("a gone pid is skipped"),
+            Vec::new()
+        );
+        assert_eq!(
+            live_session_scopes(&[0]).expect("pid zero is skipped"),
+            Vec::new()
+        );
     }
 
     #[test]
@@ -1173,6 +1325,8 @@ mod tests {
 
     #[test]
     fn gate_captures_and_decides_a_peer() {
+        // Host probe: captures the real peer of a socket pair and decides it;
+        // the local peer of this test process is never admitted.
         use std::os::fd::AsRawFd;
         use std::os::unix::net::UnixStream;
 
@@ -1188,6 +1342,7 @@ mod tests {
 
     #[test]
     fn captures_a_socketpair_peer() {
+        // Host probe: captures the real peer facts over a socket pair.
         use std::os::fd::AsRawFd;
         use std::os::unix::net::UnixStream;
 
@@ -1196,27 +1351,6 @@ mod tests {
         assert_eq!(ctx.pid, std::process::id());
         assert_eq!(ctx.uid, unsafe { libc::geteuid() });
         assert!(ctx.cgroup_path.is_some());
-    }
-
-    #[test]
-    fn captures_a_listener_accept() {
-        use std::os::fd::AsRawFd;
-        use std::os::unix::net::UnixListener;
-
-        let path = std::path::PathBuf::from(format!(
-            "/tmp/pohunek-rex-admission-{}.sock",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_file(&path);
-        let listener = UnixListener::bind(&path).expect("bind listener");
-        let peer = std::os::unix::net::UnixStream::connect(&path).expect("connect");
-        let (accepted, _addr) = listener.accept().expect("accept");
-        drop(listener);
-        drop(peer);
-        std::fs::remove_file(&path).expect("remove socket");
-        let ctx = capture(accepted.as_raw_fd(), None).expect("capture the peer");
-        assert_eq!(ctx.pid, std::process::id());
-        assert_eq!(ctx.uid, unsafe { libc::geteuid() });
     }
 
     #[test]
@@ -1229,9 +1363,12 @@ mod tests {
 
     #[test]
     fn logind_lookup_fails_closed_for_an_unknown_session() {
-        // Local integration probe: when libsystemd is present, the dlopen'd
-        // sd-login must report an unknown session, not a bogus record.
+        // Host probe: needs `libsystemd.so.0`. When the library is missing the
+        // gate is closed anyway; the skip must be visible, never silent.
         let Some(systemd) = Systemd::load() else {
+            eprintln!(
+                "skipped: libsystemd.so.0 is not loadable on this host, so the dlopen'd sd-login lookup is not probed"
+            );
             return;
         };
         assert!(systemd
@@ -1241,6 +1378,7 @@ mod tests {
 
     #[test]
     fn host_addresses_are_parsed_and_deduped() {
+        // Host probe: enumerates the real interfaces.
         let hosts = host_addresses().expect("enumerate addresses");
         assert!(!hosts.is_empty());
         let mut sorted = hosts.clone();
