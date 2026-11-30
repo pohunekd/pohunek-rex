@@ -28,6 +28,16 @@ impl Pohunek {
     /// `stdin` is written to the child when given; `--json` is always appended
     /// here, never passed by a caller.
     pub fn call(&self, args: &[&str], stdin: Option<&[u8]>) -> Result<Value> {
+        self.run(args, stdin, false)
+    }
+
+    /// Like [`Pohunek::call`], but the child writes to this process's stderr,
+    /// so a slow `session new` shows its hook progress in the pane.
+    pub fn call_showing_stderr(&self, args: &[&str], stdin: Option<&[u8]>) -> Result<Value> {
+        self.run(args, stdin, true)
+    }
+
+    fn run(&self, args: &[&str], stdin: Option<&[u8]>, inherit_stderr: bool) -> Result<Value> {
         let mut argv: Vec<&str> = args.to_vec();
         argv.push("--json");
         let command = args.first().copied().unwrap_or_default();
@@ -40,7 +50,11 @@ impl Pohunek {
                 Stdio::null()
             })
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(if inherit_stderr {
+                Stdio::inherit()
+            } else {
+                Stdio::piped()
+            })
             .spawn()
             .with_context(|| format!("failed to run {}", self.bin.display()))?;
 
@@ -63,10 +77,11 @@ impl Pohunek {
             Ok(value) => value,
             Err(error) => {
                 let stderr = String::from_utf8_lossy(&output.stderr);
-                bail!(
-                    "pohunek {command} did not print JSON ({error}); stderr: {}",
-                    head(&stderr, STDERR_HEAD_BYTES)
-                );
+                let head = head(&stderr, STDERR_HEAD_BYTES).trim();
+                if head.is_empty() {
+                    bail!("pohunek {command} did not print JSON ({error})");
+                }
+                bail!("pohunek {command} did not print JSON ({error}); stderr: {head}");
             }
         };
 

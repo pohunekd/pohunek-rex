@@ -2,10 +2,13 @@
 
 use serde::Serialize;
 
-use crate::model::Session;
+use crate::model::{Project, Runtime, Session};
 
 /// The most items a Rex picker accepts.
 pub const PICKER_ITEM_LIMIT: usize = 2000;
+
+/// The project picker id that means "no project".
+pub const NO_PROJECT: &str = "-";
 
 /// One `rex.ui.pick` item, with the field names Rex reads.
 #[derive(Debug, Clone, Serialize)]
@@ -19,15 +22,23 @@ pub struct PickItem {
     pub icon: &'static str,
 }
 
-/// The picker title. Sessions past [`PICKER_ITEM_LIMIT`] cannot be listed, so
+/// The picker title. Items past [`PICKER_ITEM_LIMIT`] cannot be listed, so
 /// their count is carried here.
-pub fn picker_title(total: usize, shown: usize) -> String {
+fn picker_title(kind: &str, total: usize, shown: usize) -> String {
     let dropped = total.saturating_sub(shown);
     if dropped == 0 {
-        format!("Pohunek sessions ({total})")
+        format!("Pohunek {kind} ({total})")
     } else {
-        format!("Pohunek sessions ({total}, {dropped} not shown)")
+        format!("Pohunek {kind} ({total}, {dropped} not shown)")
     }
+}
+
+/// Cuts `items` to what a picker accepts and returns the title to show with
+/// them, naming whatever was left out.
+pub fn capped(kind: &str, mut items: Vec<PickItem>) -> (String, Vec<PickItem>) {
+    let total = items.len();
+    items.truncate(PICKER_ITEM_LIMIT);
+    (picker_title(kind, total, items.len()), items)
 }
 
 /// The sessions as picker items: blocked first, then working, then idle, then
@@ -39,8 +50,44 @@ pub fn session_items(sessions: &[Session]) -> Vec<PickItem> {
             .cmp(&rank(b))
             .then_with(|| b.updated_at.cmp(&a.updated_at))
     });
-    ordered.truncate(PICKER_ITEM_LIMIT);
     ordered.into_iter().map(item).collect()
+}
+
+/// The runtimes an agent can start: only those the host reports available.
+pub fn runtime_items(runtimes: &[Runtime]) -> Vec<PickItem> {
+    runtimes
+        .iter()
+        .filter(|runtime| runtime.available)
+        .map(|runtime| PickItem {
+            id: runtime.agent.clone(),
+            title: runtime
+                .display_name
+                .clone()
+                .unwrap_or_else(|| runtime.agent.clone()),
+            subtitle: None,
+            detail: runtime.audience.clone(),
+            icon: "code",
+        })
+        .collect()
+}
+
+/// The projects, behind the entry that starts a session without one.
+pub fn project_items(projects: &[Project]) -> Vec<PickItem> {
+    let mut items = vec![PickItem {
+        id: NO_PROJECT.to_string(),
+        title: "No project".to_string(),
+        subtitle: None,
+        detail: None,
+        icon: "folder",
+    }];
+    items.extend(projects.iter().map(|project| PickItem {
+        id: project.id.clone(),
+        title: project.label.clone(),
+        subtitle: None,
+        detail: None,
+        icon: "folder",
+    }));
+    items
 }
 
 /// The sort group of a session; an absent or unknown activity sorts last.

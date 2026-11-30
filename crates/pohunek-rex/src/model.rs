@@ -10,6 +10,30 @@ use serde::Deserialize;
 /// characters that carry the millisecond timestamp.
 pub const SHORT_ID_CHARS: usize = 12;
 
+/// One entry of `pohunek host inspect local --json` under `runtimes`.
+///
+/// CLI 0.45.0 prints `agent`, `agent_base`, `available`, `path`, `version` and
+/// `supported`, and no `display_name` or `audience`, so both stay optional.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Runtime {
+    pub agent: String,
+    #[serde(default)]
+    pub available: bool,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub audience: Option<String>,
+}
+
+/// One entry of `pohunek project list --json`; CLI 0.45.0 names a project with
+/// `id` and `label`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Project {
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+}
+
 /// The spawner link of a child session.
 #[derive(Debug, Clone, Deserialize)]
 pub struct SpawnedBy {
@@ -63,12 +87,17 @@ impl Session {
     /// The first [`SHORT_ID_CHARS`] characters of the id, or the whole id when
     /// it is shorter.
     pub fn short_id(&self) -> &str {
-        let end = self
-            .id
-            .char_indices()
-            .nth(SHORT_ID_CHARS)
-            .map(|(index, _)| index)
-            .unwrap_or(self.id.len());
-        &self.id[..end]
+        short_id(&self.id)
     }
+}
+
+/// The first [`SHORT_ID_CHARS`] characters of a Pohunek id, or the whole id when
+/// it is shorter.
+pub fn short_id(id: &str) -> &str {
+    let end = id
+        .char_indices()
+        .nth(SHORT_ID_CHARS)
+        .map(|(index, _)| index)
+        .unwrap_or(id.len());
+    &id[..end]
 }
