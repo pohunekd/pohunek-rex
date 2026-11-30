@@ -65,6 +65,8 @@ pub struct Options {
     /// The allowlisted remote addresses of the admission gate. Required: the
     /// CLI refuses to start `serve` without one.
     pub allow_remote_hosts: Vec<IpAddr>,
+    /// The bound on the live-session-scope check of one connection.
+    pub live_scope_timeout: Duration,
 }
 
 /// The state every connection shares.
@@ -90,6 +92,8 @@ pub struct Inner {
     /// alike, is decided here before its first byte, and the gate cannot be
     /// switched off.
     admission: Gate,
+    /// The bound on the live-session-scope check of one connection.
+    live_scope_timeout: Duration,
 }
 
 struct Ticket {
@@ -271,6 +275,7 @@ pub async fn run(options: Options) -> Result<()> {
         started_at: rfc3339(SystemTime::now()),
         listen: options.listen.clone(),
         admission,
+        live_scope_timeout: options.live_scope_timeout,
     });
 
     let listener = bind(&options.listen)?;
@@ -416,9 +421,11 @@ async fn run_exec(argv: &[String]) -> Result<()> {
 }
 
 /// Run the admission gate on an accepted connection, before its first byte:
-/// capture the peer, gather the live session scopes and decide. On refusal
-/// (or a capture failure) the reason and the peer pid go into the log and the
-/// connection is dropped without reading anything.
+/// capture the peer, decide the captured facts, and only for an otherwise
+/// admissible peer gather the live session scopes under the configured bound,
+/// then decide once more. On refusal (or a capture failure) the reason and
+/// the peer pid go into the log and the connection is dropped without reading
+/// anything.
 async fn admit_connection(inner: &Inner, stream: UnixStream) -> Result<UnixStream, ()> {
     let peer = match inner.admission.capture(stream.as_raw_fd()) {
         Ok(peer) => peer,
@@ -427,17 +434,34 @@ async fn admit_connection(inner: &Inner, stream: UnixStream) -> Result<UnixStrea
             return Err(());
         }
     };
-    let scopes = match live_session_scopes(inner).await {
-        Ok(scopes) => scopes,
-        Err(error) => {
-            log_refusal_raw(
-                Some(peer.pid),
-                "live_scopes_unavailable",
-                &error.to_string(),
-            );
-            return Err(());
-        }
-    };
+    // The captured facts (uid, cgroup, logind, allowlist, loopback, own
+    // addresses) are enough to refuse a local or foreign peer, so a refused
+    // peer never triggers the daemon call the scope check needs.
+    if let Err(refusal) = inner.admission.decide_before_live_check(&peer) {
+        log_refusal(&refusal);
+        return Err(());
+    }
+    let scopes =
+        match tokio::time::timeout(inner.live_scope_timeout, live_session_scopes(inner)).await {
+            Ok(Ok(scopes)) => scopes,
+            Ok(Err(error)) => {
+                log_refusal_raw(
+                    Some(peer.pid),
+                    "live_scopes_unavailable",
+                    &error.to_string(),
+                );
+                return Err(());
+            }
+            Err(_) => {
+                // The scope check has a bound and the bound is part of the
+                // admission precondition: an unanswered check refuses.
+                log_refusal(&Refusal::Reason {
+                    pid: peer.pid,
+                    reason: admission::RefuseReason::LiveScopesTimedOut,
+                });
+                return Err(());
+            }
+        };
     match inner.admission.decide(&peer, &scopes) {
         Ok(()) => {
             tracing::debug!(
@@ -489,42 +513,105 @@ fn log_refusal(refusal: &Refusal) {
     }
 }
 
-/// Rex methods the bridge refuses with an explicit error. These are the
-/// operations a real Rex host offers that an admitted ssh client must not
-/// drive: creating or destroying sessions, windows and blocks, closing, and
-/// reorganizing the tree, driving other clients, and the `fs` block (`rex
-/// cp`). The bridge answers them with its own error rather than
-/// `method_not_found`, so the policy is visible to the client. Port forwards
-/// have no method in this API revision; a method that does not exist stays
+/// Rex methods the bridge refuses with an explicit error. Derived from the
+/// method catalogue of the lab server's `/api/help` at API revision 24
+/// (captured with the `probe` client against a private `rex server run`; the
+/// captured document is not committed): every catalogue method the bridge
+/// does not serve, so a real Rex method beyond the small served surface
+/// answers `refused` instead of a confusing `method_not_found`. The whole
+/// `com.superlogical.fs.` prefix is refused with them: the fs block (`rex
+/// cp`) must not be driven through this bridge at all. Port forwards have no
+/// method in this revision, and a method that is in neither set stays
 /// `method_not_found`.
 fn is_refused_method(method: &str) -> bool {
     const REFUSED: &[&str] = &[
+        "block.close",
+        "block.event",
+        "client.action",
+        "client.inspect",
+        "client.key",
+        "client.list",
+        "client.perform",
+        "client.reply",
+        "client.set_label",
+        "client.set_script",
+        "client.undo_close",
+        "com.superlogical.fs.download_begin",
+        "com.superlogical.fs.upload_begin",
+        "com.superlogical.onboarding.set_step",
+        "com.superlogical.onboarding.state",
+        "com.superlogical.terminal.blob_read",
+        "com.superlogical.terminal.clear",
+        "com.superlogical.terminal.clipboard_read",
+        "com.superlogical.terminal.download_begin",
+        "com.superlogical.terminal.format",
+        "com.superlogical.terminal.input_mode",
+        "com.superlogical.terminal.list_dir",
+        "com.superlogical.terminal.modes",
+        "com.superlogical.terminal.ports",
+        "com.superlogical.terminal.process",
+        "com.superlogical.terminal.program_resume_records",
+        "com.superlogical.terminal.program_status",
+        "com.superlogical.terminal.pwd",
+        "com.superlogical.terminal.reset",
+        "com.superlogical.terminal.resize",
+        "com.superlogical.terminal.set_theme",
+        "com.superlogical.terminal.size",
+        "com.superlogical.terminal.title",
+        "com.superlogical.terminal.upload_begin",
+        "com.superlogical.terminal.write",
+        "com.superlogical.tunnel.info",
+        "focus_history.reverse",
+        "hosts.put",
+        "hosts.remove",
+        "server.apple.grant_file_access",
+        "server.apple.privacy_status",
+        "server.config_reload",
+        "server.status",
+        "server.stop",
+        "server.tailscale.disable",
+        "server.tailscale.enable",
+        "server.tailscale.login",
+        "server.tailscale.logout",
+        "server.tailscale.rename",
+        "server.whoami",
+        "session.attach_all",
+        "session.close_layer",
+        "session.close_window",
         "session.create",
         "session.destroy",
-        "session.new_block",
-        "session.new_split",
-        "session.new_window",
-        "session.new_layer",
-        "window.create",
-        "session.close_window",
-        "session.close_layer",
+        "session.detach",
+        "session.detach_block",
+        "session.disown_block",
+        "session.float_block",
+        "session.focus_block",
+        "session.focus_direction",
+        "session.focus_next_pane",
+        "session.focus_next_window",
+        "session.focus_previous_pane",
+        "session.focus_previous_window",
+        "session.focus_window",
+        "session.help",
+        "session.list_clients",
+        "session.lower_layer",
         "session.move",
         "session.move_block",
         "session.move_window",
-        "session.transfer_window",
-        "session.swap_blocks",
-        "session.detach_block",
-        "session.float_block",
+        "session.new_block",
+        "session.new_layer",
+        "session.new_split",
+        "session.new_window",
+        "session.raise_layer",
         "session.resize_layer",
         "session.resize_pane",
         "session.set_block_label",
         "session.set_label",
-        "session.set_window_label",
         "session.set_layer_state",
+        "session.set_window_label",
+        "session.swap_blocks",
+        "session.transfer_window",
         "session.zoom_block",
-        "client.perform",
-        "client.reply",
-        "server.config_reload",
+        "target.complete",
     ];
     REFUSED.contains(&method) || method.starts_with("com.superlogical.fs.")
 }
@@ -1635,18 +1722,9 @@ fn server_status(inner: &Inner, session_count: usize) -> Value {
         "api_revision": API_REVISION,
         "api_min_revision": 0,
         "config": { "generation": 1, "hash": "" },
-        // The admission gate is always on: it decides every connection before
-        // its first byte and cannot be switched off.
-        "admission": {
-            "enabled": true,
-            "mode": "sshd-login-only",
-            "allow_remote_hosts": inner
-                .admission
-                .allow_remote_hosts()
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<String>>(),
-        },
+        // No `admission` key: the lab server's `server_status` (revision 24)
+        // carries none, so a Rex client never sees this shape and cannot
+        // start a client-side admission flow. The gate is always on.
         "listeners": [{
             "endpoint": format!("unix://{}", inner.listen.display()),
             "addresses": [inner.listen.display().to_string()],
@@ -1934,6 +2012,8 @@ mod tests {
 
     #[test]
     fn the_refused_method_list_is_explicit_and_leaves_the_reads_alone() {
+        // The refused set, derived from the lab catalogue at revision 24: a
+        // representative sample of what an admitted ssh client must not drive.
         for method in [
             "session.create",
             "session.destroy",
@@ -1941,53 +2021,70 @@ mod tests {
             "session.new_split",
             "session.new_window",
             "session.new_layer",
-            "window.create",
             "session.close_window",
             "session.close_layer",
             "session.move",
             "session.move_block",
-            "session.move_window",
-            "session.transfer_window",
             "session.swap_blocks",
+            "session.detach",
             "session.detach_block",
             "session.float_block",
+            "session.zoom_block",
+            "session.focus_block",
+            "session.focus_window",
             "session.resize_layer",
             "session.resize_pane",
-            "session.set_block_label",
             "session.set_label",
             "session.set_window_label",
-            "session.set_layer_state",
-            "session.zoom_block",
+            "client.action",
             "client.perform",
             "client.reply",
+            "client.key",
             "server.config_reload",
+            "server.stop",
+            "hosts.put",
             "com.superlogical.fs.stat",
             "com.superlogical.fs.mkdir",
         ] {
             assert!(is_refused_method(method), "{method} must be refused");
         }
         for method in [
+            "help.all",
+            "server.version",
+            "hosts.list",
+            "client.keymap",
             "session.list",
-            "session.view",
             "session.bootstrap",
-            "target.resolve",
-            "session.describe_block",
             "session.attach",
+            "session.view",
+            "session.list_blocks",
+            "session.own_block",
+            "session.describe_block",
             "block.method",
             "block.own",
             "block.resize",
-            "server.version",
-            "client.keymap",
+            "block_creator.list",
+            "data.connect",
+            "target.resolve",
         ] {
             assert!(
                 !is_refused_method(method),
                 "{method} is served, not refused"
             );
         }
-        assert!(
-            !is_refused_method("session.this_method_does_not_exist"),
-            "a method that does not exist stays method_not_found"
-        );
+        for method in [
+            // Absent from the catalogue at revision 24: the design's
+            // shorthand for a new Rex tab (`window.create`) does not exist.
+            "window.create",
+            "session.close",
+            "session.kill",
+            "session.this_method_does_not_exist",
+        ] {
+            assert!(
+                !is_refused_method(method),
+                "{method} does not exist in the catalogue, so it stays method_not_found"
+            );
+        }
     }
 
     /// A client with two data connections on one block keeps the newer one when

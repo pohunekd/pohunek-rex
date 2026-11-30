@@ -75,5 +75,12 @@ pub enum Command {
         /// fails at start without it.
         #[arg(long, value_name = "ADDR", required = true)]
         allow_remote_host: Vec<String>,
+
+        /// How many seconds the live-session-scope check may wait on the
+        /// Pohunek daemon for one connection. Required: the bound is part of
+        /// the admission precondition, and the bridge fails at start without
+        /// one.
+        #[arg(long, value_name = "SECS", required = true)]
+        live_scope_timeout: u64,
     },
 }
