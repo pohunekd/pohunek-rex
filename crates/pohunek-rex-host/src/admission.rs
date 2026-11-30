@@ -25,7 +25,6 @@ use anyhow::{bail, Result};
 /// The PAM service name an admitted session must carry: the peer logged in
 /// over ssh.
 pub const SSHD_SERVICE: &str = "sshd";
-
 /// Why a connection was refused. The names are stable: they go into the
 /// refusal log lines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -303,7 +302,6 @@ struct Ucred {
 
 /// An owned pidfd; closed when it drops.
 struct Pidfd(RawFd);
-
 impl Drop for Pidfd {
     fn drop(&mut self) {
         // SAFETY: `self.0` is a pidfd returned by the kernel and owned by
@@ -412,10 +410,144 @@ fn cgroup_path(pid: u32) -> std::io::Result<String> {
     ))
 }
 
+/// An owned `dlopen` handle; closed when it drops.
+struct DlHandle(*mut libc::c_void);
+
+impl Drop for DlHandle {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is a handle this struct owns and is still valid;
+        // dlclose returns the library reference.
+        unsafe {
+            libc::dlclose(self.0);
+        }
+    }
+}
+
+/// `sd_session_is_remote(const char *session)`.
+type SdSessionIntFn = unsafe extern "C" fn(*const libc::c_char) -> libc::c_int;
+
+/// `sd_session_get_service(const char *session, char **ret)` and friends.
+type SdSessionGetFn =
+    unsafe extern "C" fn(*const libc::c_char, *mut *mut libc::c_char) -> libc::c_int;
+
+/// A loaded `libsystemd.so.0` for the `sd_session_*` lookups.
+///
+/// The design queries logind through its own library, never the internal
+/// `/run/systemd/sessions` files. Every failure yields no record and the
+/// connection fails closed.
+pub struct Systemd {
+    // Held for its drop: closing the libsystemd handle when the gate goes
+    // away. The field itself is never read.
+    _handle: DlHandle,
+    is_remote: SdSessionIntFn,
+    get_service: SdSessionGetFn,
+    get_remote_host: SdSessionGetFn,
+}
+
+// SAFETY: the resolved sd-login functions are thread-safe, and the handle is
+// used only for lookups after `load` returned; sharing the struct across the
+// accept tasks is sound.
+unsafe impl Send for Systemd {}
+// SAFETY: see `Send`; lookups only read state logind guards itself.
+unsafe impl Sync for Systemd {}
+
+/// Resolve `name` from `handle`; `None` when the symbol is absent.
+unsafe fn dlsym_fn<T>(handle: *mut libc::c_void, name: &std::ffi::CStr) -> Option<T> {
+    // SAFETY: dlsym resolves a symbol; a null result means it is absent.
+    let sym = unsafe { libc::dlsym(handle, name.as_ptr()) };
+    if sym.is_null() {
+        return None;
+    }
+    // SAFETY: `sym` is a non-null symbol address the caller matched to the
+    // requested function pointer type.
+    Some(unsafe { std::mem::transmute_copy::<*mut libc::c_void, T>(&sym) })
+}
+
+impl Systemd {
+    /// Load `libsystemd.so.0` and resolve the `sd_session_*` symbols. `None`
+    /// when the library or a symbol is missing; the admission gate then
+    /// refuses every session-scope peer (fail closed).
+    pub fn load() -> Option<Systemd> {
+        // SAFETY: dlopen returns a handle to a public system library; the
+        // process is single-threaded at start-up here.
+        let handle = unsafe {
+            libc::dlopen(
+                c"libsystemd.so.0".as_ptr(),
+                libc::RTLD_LAZY | libc::RTLD_LOCAL,
+            )
+        };
+        if handle.is_null() {
+            return None;
+        }
+        let handle = DlHandle(handle);
+        let is_remote =
+            // SAFETY: `dlsym_fn` checks the symbol is present and types it.
+            unsafe { dlsym_fn(handle.0, c"sd_session_is_remote") }?;
+        let get_service =
+            // SAFETY: `dlsym_fn` checks the symbol is present and types it.
+            unsafe { dlsym_fn(handle.0, c"sd_session_get_service") }?;
+        let get_remote_host =
+            // SAFETY: `dlsym_fn` checks the symbol is present and types it.
+            unsafe { dlsym_fn(handle.0, c"sd_session_get_remote_host") }?;
+        Some(Systemd {
+            _handle: handle,
+            is_remote,
+            get_service,
+            get_remote_host,
+        })
+    }
+
+    /// The logind record for `session_id`; `None` when logind does not know
+    /// the session or any getter fails (fail closed).
+    pub fn session_record(&self, session_id: &str) -> Option<LogindRecord> {
+        let c_session = std::ffi::CString::new(session_id).ok()?;
+        let ptr = c_session.as_ptr();
+        // SAFETY: `is_remote` is sd-login's; a NUL-terminated session id is
+        // its contract.
+        let remote_rc = unsafe { (self.is_remote)(ptr) };
+        if remote_rc < 0 {
+            return None;
+        }
+        let service = self.get_string(self.get_service, ptr)?;
+        let remote_host = self
+            .get_string(self.get_remote_host, ptr)
+            .unwrap_or_default();
+        Some(LogindRecord {
+            service,
+            remote: remote_rc > 0,
+            remote_host,
+        })
+    }
+
+    /// Call a logind string getter and return the allocated string, freed
+    /// with libc `free` as the sd-login contract demands.
+    fn get_string(&self, getter: SdSessionGetFn, session: *const libc::c_char) -> Option<String> {
+        let mut out: *mut libc::c_char = std::ptr::null_mut();
+        // SAFETY: `getter` allocates `out` on success and the caller owns it.
+        let rc = unsafe { getter(session, std::ptr::addr_of_mut!(out)) };
+        if rc < 0 || out.is_null() {
+            return None;
+        }
+        // SAFETY: `out` is a NUL-terminated string we now own.
+        let text = unsafe { std::ffi::CStr::from_ptr(out) }
+            .to_string_lossy()
+            .into_owned();
+        // SAFETY: logind strings come from `malloc`; the sd-login contract
+        // asks the caller to free them with `free`.
+        unsafe {
+            libc::free(out.cast());
+        }
+        Some(text)
+    }
+}
+
 /// Capture the peer facts of an accepted connection: the uid, the pid, a
-/// pidfd-guarded liveness check and the cgroup path, all before any byte is
-/// read. `SO_PEERPIDFD` pins the peer process while the check runs.
-pub fn capture(fd: RawFd) -> Result<PeerCtx, CaptureFailure> {
+/// pidfd-guarded liveness check, the cgroup path and the logind record, all
+/// before any byte is read. `SO_PEERPIDFD` pins the peer process while the
+/// check runs. `systemd` is the dlopen'd libsystemd for the logind lookup,
+/// when loading it succeeded; a peer whose cgroup is a logind session scope
+/// whose record is unavailable fails closed.
+pub fn capture(fd: RawFd, systemd: Option<&Systemd>) -> Result<PeerCtx, CaptureFailure> {
     let cred = peercred(fd)?;
     let pid = cred.pid.max(0) as u32;
     let pidfd = Pidfd(peer_pidfd(fd, pid)?);
@@ -442,11 +574,15 @@ pub fn capture(fd: RawFd) -> Result<PeerCtx, CaptureFailure> {
             });
         }
     };
+    let logind = match session_scope(&cgroup) {
+        Some(scope) => systemd.and_then(|systemd| systemd.session_record(&scope.session)),
+        None => None,
+    };
     Ok(PeerCtx {
         pid,
         uid: cred.uid,
         cgroup_path: Some(cgroup),
-        logind: None,
+        logind,
     })
 }
 
@@ -506,7 +642,7 @@ pub fn host_addresses() -> std::io::Result<Vec<IpAddr>> {
 mod tests {
     use super::{
         capture, decide, host_addresses, parse_allowlist, session_scope, CaptureFailure, Decision,
-        LogindRecord, RefuseReason, ScopeId, Verdict, SSHD_SERVICE,
+        LogindRecord, RefuseReason, ScopeId, Systemd, Verdict, SSHD_SERVICE,
     };
     use std::net::IpAddr;
 
@@ -810,7 +946,7 @@ mod tests {
         use std::os::unix::net::UnixStream;
 
         let (a, _b) = UnixStream::pair().expect("socket pair");
-        let ctx = capture(a.as_raw_fd()).expect("capture the peer");
+        let ctx = capture(a.as_raw_fd(), None).expect("capture the peer");
         assert_eq!(ctx.pid, std::process::id());
         assert_eq!(ctx.uid, unsafe { libc::geteuid() });
         assert!(ctx.cgroup_path.is_some());
@@ -832,14 +968,29 @@ mod tests {
         drop(listener);
         drop(peer);
         std::fs::remove_file(&path).expect("remove socket");
-        let ctx = capture(accepted.as_raw_fd()).expect("capture the peer");
+        let ctx = capture(accepted.as_raw_fd(), None).expect("capture the peer");
         assert_eq!(ctx.pid, std::process::id());
         assert_eq!(ctx.uid, unsafe { libc::geteuid() });
     }
 
     #[test]
     fn capture_fails_closed_on_a_bad_fd() {
-        assert!(matches!(capture(-1), Err(CaptureFailure::Peercred(_))));
+        assert!(matches!(
+            capture(-1, None),
+            Err(CaptureFailure::Peercred(_))
+        ));
+    }
+
+    #[test]
+    fn logind_lookup_fails_closed_for_an_unknown_session() {
+        // Local integration probe: when libsystemd is present, the dlopen'd
+        // sd-login must report an unknown session, not a bogus record.
+        let Some(systemd) = Systemd::load() else {
+            return;
+        };
+        assert!(systemd
+            .session_record("definitely-not-a-session-xyz")
+            .is_none());
     }
 
     #[test]
