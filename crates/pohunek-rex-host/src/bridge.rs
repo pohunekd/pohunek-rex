@@ -1932,6 +1932,64 @@ mod tests {
         std::fs::remove_dir_all(&directory).expect("cleanup");
     }
 
+    #[test]
+    fn the_refused_method_list_is_explicit_and_leaves_the_reads_alone() {
+        for method in [
+            "session.create",
+            "session.destroy",
+            "session.new_block",
+            "session.new_split",
+            "session.new_window",
+            "session.new_layer",
+            "window.create",
+            "session.close_window",
+            "session.close_layer",
+            "session.move",
+            "session.move_block",
+            "session.move_window",
+            "session.transfer_window",
+            "session.swap_blocks",
+            "session.detach_block",
+            "session.float_block",
+            "session.resize_layer",
+            "session.resize_pane",
+            "session.set_block_label",
+            "session.set_label",
+            "session.set_window_label",
+            "session.set_layer_state",
+            "session.zoom_block",
+            "client.perform",
+            "client.reply",
+            "server.config_reload",
+            "com.superlogical.fs.stat",
+            "com.superlogical.fs.mkdir",
+        ] {
+            assert!(is_refused_method(method), "{method} must be refused");
+        }
+        for method in [
+            "session.list",
+            "session.view",
+            "session.bootstrap",
+            "target.resolve",
+            "session.describe_block",
+            "session.attach",
+            "block.method",
+            "block.own",
+            "block.resize",
+            "server.version",
+            "client.keymap",
+        ] {
+            assert!(
+                !is_refused_method(method),
+                "{method} is served, not refused"
+            );
+        }
+        assert!(
+            !is_refused_method("session.this_method_does_not_exist"),
+            "a method that does not exist stays method_not_found"
+        );
+    }
+
     /// A client with two data connections on one block keeps the newer one when
     /// the older one closes, and loses the newer one when it closes itself.
     #[test]
