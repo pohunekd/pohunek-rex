@@ -7,6 +7,9 @@
 //! Unix socket with a fixed fake session (G1) or with real Pohunek sessions
 //! (G2, G3).
 
+// `pub` keeps the pure decision core reachable in intermediate commits that
+// wire it later; the table tests use it directly.
+pub mod admission;
 mod backend;
 mod bridge;
 mod cli;

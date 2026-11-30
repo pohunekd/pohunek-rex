@@ -1,0 +1,540 @@
+//! The admission gate for the bridge socket.
+//!
+//! The bridge is a deputy with one identity: the Rex protocol has no
+//! delegation, so Rex gives the bridge nothing authenticated about a client,
+//! and the bridge gates who may use it before any request is read. Every
+//! accepted connection, control and data alike, is decided here before the
+//! first byte: the peer must run as the bridge owner's uid, inside a logind
+//! session scope, and logind must attest an sshd login from an allowlisted
+//! remote address that is neither loopback nor one of the host's own
+//! addresses. A session scope that already holds a live Pohunek session is
+//! refused too, because that scope is an admitted client's workspace, not a
+//! door. Everything else is refused and the refusal is logged with the peer
+//! pid and the reason.
+//!
+//! This module holds the pure decision core: it takes captured facts (uid,
+//! cgroup path, logind record, allowlist, live session scopes) and returns
+//! admit or refuse-with-reason. The side-effecting capture (peer credentials,
+//! pidfd liveness, cgroup read, logind lookup) lives beside it and feeds it.
+
+use std::net::IpAddr;
+
+use anyhow::{bail, Result};
+
+/// The PAM service name an admitted session must carry: the peer logged in
+/// over ssh.
+pub const SSHD_SERVICE: &str = "sshd";
+
+/// Why a connection was refused. The names are stable: they go into the
+/// refusal log lines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefuseReason {
+    /// The peer runs as another uid than the bridge owner.
+    ForeignUid,
+    /// `/proc/<pid>/cgroup` could not be read; fail closed.
+    CgroupUnreadable,
+    /// The peer's cgroup is not the owner's logind session scope: a worker
+    /// unit, a systemd user service, a desktop session, a system slice.
+    CgroupNotLoginScope,
+    /// logind could not attest the peer's session; fail closed.
+    LogindUnavailable,
+    /// The logind session was not registered by sshd.
+    NotSshdService,
+    /// The logind session is not a remote login.
+    NotRemote,
+    /// The logind remote host is not an IP literal (a hostname, such as a
+    /// `UseDNS yes` value).
+    RemoteHostNotIp,
+    /// The logind remote host is not on the allowlist.
+    RemoteHostUnlisted,
+    /// The logind remote host is loopback.
+    LoopbackRefused,
+    /// The logind remote host is one of the host's own addresses; refused
+    /// even when it is on the allowlist.
+    OwnAddressRefused,
+    /// The peer's session scope already holds a live Pohunek session.
+    SharedWithLiveSession,
+}
+
+impl RefuseReason {
+    /// The stable log code for the reason.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ForeignUid => "foreign_uid",
+            Self::CgroupUnreadable => "cgroup_unreadable",
+            Self::CgroupNotLoginScope => "cgroup_not_login_scope",
+            Self::LogindUnavailable => "logind_unavailable",
+            Self::NotSshdService => "not_sshd_service",
+            Self::NotRemote => "not_remote",
+            Self::RemoteHostNotIp => "remote_host_not_ip",
+            Self::RemoteHostUnlisted => "remote_host_unlisted",
+            Self::LoopbackRefused => "loopback_refused",
+            Self::OwnAddressRefused => "own_address_refused",
+            Self::SharedWithLiveSession => "shared_with_live_session",
+        }
+    }
+}
+
+/// The logind record of the peer's session, as logind attests it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogindRecord {
+    /// The PAM service name the session was registered by.
+    pub service: String,
+    /// Whether the session is a remote login.
+    pub remote: bool,
+    /// The remote host, as logind reports it; empty when there is none.
+    pub remote_host: String,
+}
+
+/// The logind session scope a cgroup path names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopeId {
+    /// The uid the user slice names.
+    pub user: u32,
+    /// The logind session id, for example `5` or `c1`.
+    pub session: String,
+}
+
+/// The inputs of one admission decision.
+#[derive(Debug, Clone)]
+pub struct Decision<'a> {
+    /// The bridge owner's uid: the bridge process's effective uid.
+    pub bridge_uid: u32,
+    /// The peer's uid from `SO_PEERCRED`.
+    pub peer_uid: u32,
+    /// The peer's cgroup path; `None` when it could not be read (fail
+    /// closed).
+    pub cgroup: Option<&'a str>,
+    /// The peer session's logind record; `None` when logind could not attest
+    /// the session (fail closed).
+    pub logind: Option<&'a LogindRecord>,
+    /// The allowlisted remote addresses.
+    pub allow_remote_hosts: &'a [IpAddr],
+    /// The host's own addresses; a remote host equal to one is refused even
+    /// when it is on the allowlist.
+    pub host_addresses: &'a [IpAddr],
+    /// The session scopes that hold a live Pohunek session.
+    pub live_session_scopes: &'a [ScopeId],
+}
+
+/// The outcome of an admission decision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verdict {
+    /// The connection is admitted.
+    Admit,
+    /// The connection is refused for the given reason.
+    Refuse(RefuseReason),
+}
+
+/// Decide whether an accepted connection is admitted, before any byte is read.
+///
+/// The order follows the design: the peer must be the bridge owner's uid, its
+/// cgroup must name the owner's logind session scope, logind must attest the
+/// session, the session must be an sshd login from an allowlisted remote IP
+/// literal that is neither loopback nor one of the host's own addresses, and
+/// the session scope must not hold a live Pohunek session.
+#[must_use]
+pub fn decide(d: &Decision<'_>) -> Verdict {
+    // 1. The peer must run as the bridge owner's uid.
+    if d.peer_uid != d.bridge_uid {
+        return Verdict::Refuse(RefuseReason::ForeignUid);
+    }
+    // 2. The peer's cgroup must name the owner's logind session scope.
+    let Some(cgroup) = d.cgroup else {
+        return Verdict::Refuse(RefuseReason::CgroupUnreadable);
+    };
+    let Some(scope) = session_scope(cgroup) else {
+        return Verdict::Refuse(RefuseReason::CgroupNotLoginScope);
+    };
+    if scope.user != d.peer_uid {
+        return Verdict::Refuse(RefuseReason::CgroupNotLoginScope);
+    }
+    // 3. logind must attest the session.
+    let Some(record) = d.logind else {
+        return Verdict::Refuse(RefuseReason::LogindUnavailable);
+    };
+    // 4. The session must be an sshd login from an allowlisted remote address.
+    if record.service != SSHD_SERVICE {
+        return Verdict::Refuse(RefuseReason::NotSshdService);
+    }
+    if !record.remote {
+        return Verdict::Refuse(RefuseReason::NotRemote);
+    }
+    let Ok(remote) = record.remote_host.parse::<IpAddr>() else {
+        return Verdict::Refuse(RefuseReason::RemoteHostNotIp);
+    };
+    if remote.is_loopback() {
+        return Verdict::Refuse(RefuseReason::LoopbackRefused);
+    }
+    if d.host_addresses.contains(&remote) {
+        return Verdict::Refuse(RefuseReason::OwnAddressRefused);
+    }
+    if !d.allow_remote_hosts.contains(&remote) {
+        return Verdict::Refuse(RefuseReason::RemoteHostUnlisted);
+    }
+    // 5. The session scope must not hold a live Pohunek session.
+    if d.live_session_scopes.contains(&scope) {
+        return Verdict::Refuse(RefuseReason::SharedWithLiveSession);
+    }
+    Verdict::Admit
+}
+
+/// Parse a cgroup path into the logind session scope it names.
+///
+/// An admitted peer's cgroup is exactly
+/// `/user.slice/user-<uid>.slice/session-<N>.scope`; a worker unit, an
+/// `app.slice` service, a system slice and every other shape is `None`. The
+/// named user slice must also be the peer uid's slice, which [`decide`]
+/// checks against `Decision::peer_uid`.
+#[must_use]
+pub fn session_scope(cgroup: &str) -> Option<ScopeId> {
+    let parts: Vec<&str> = cgroup.split('/').filter(|part| !part.is_empty()).collect();
+    let [user_slice, user_part, session_part] = parts.as_slice() else {
+        return None;
+    };
+    if *user_slice != "user.slice" {
+        return None;
+    }
+    let uid = user_part.strip_prefix("user-")?.strip_suffix(".slice")?;
+    if uid.is_empty() || !uid.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let user = uid.parse::<u32>().ok()?;
+    let session = session_part
+        .strip_prefix("session-")?
+        .strip_suffix(".scope")?;
+    if session.is_empty() || !session.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+        return None;
+    }
+    Some(ScopeId {
+        user,
+        session: session.to_owned(),
+    })
+}
+
+/// Parse the allowlist values into IP literals.
+///
+/// The allowlist is a required, explicit list of remote addresses: every
+/// value must be an IP literal, and the list must not be empty. The failure
+/// messages name the offending value so the start-up error is actionable.
+pub fn parse_allowlist(values: &[String]) -> Result<Vec<IpAddr>> {
+    let mut hosts = Vec::with_capacity(values.len());
+    for value in values {
+        let Ok(host) = value.parse::<IpAddr>() else {
+            bail!(
+                "--allow-remote-host {value} is not an IP literal; the allowlist takes addresses only, hostnames are refused"
+            );
+        };
+        hosts.push(host);
+    }
+    if hosts.is_empty() {
+        bail!(
+            "no --allow-remote-host was given; the admission gate has no allowlist, so it would refuse every peer"
+        );
+    }
+    Ok(hosts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        decide, parse_allowlist, session_scope, Decision, LogindRecord, RefuseReason, ScopeId,
+        Verdict, SSHD_SERVICE,
+    };
+    use std::net::IpAddr;
+
+    /// One table row: an admitted ssh login from an allowlisted host, with
+    /// every field overridable for the refusal cases.
+    struct Case {
+        bridge_uid: u32,
+        peer_uid: u32,
+        cgroup: Option<String>,
+        logind: Option<LogindRecord>,
+        allow: Vec<std::net::IpAddr>,
+        host: Vec<std::net::IpAddr>,
+        live: Vec<ScopeId>,
+    }
+
+    impl Case {
+        fn ssh_login() -> Self {
+            Self {
+                bridge_uid: 1000,
+                peer_uid: 1000,
+                cgroup: Some("/user.slice/user-1000.slice/session-5.scope".to_owned()),
+                logind: Some(LogindRecord {
+                    service: SSHD_SERVICE.to_owned(),
+                    remote: true,
+                    remote_host: "203.0.113.7".to_owned(),
+                }),
+                allow: vec!["203.0.113.7".parse::<IpAddr>().expect("parse ip")],
+                host: Vec::new(),
+                live: Vec::new(),
+            }
+        }
+
+        fn run(&self) -> Verdict {
+            decide(&Decision {
+                bridge_uid: self.bridge_uid,
+                peer_uid: self.peer_uid,
+                cgroup: self.cgroup.as_deref(),
+                logind: self.logind.as_ref(),
+                allow_remote_hosts: &self.allow,
+                host_addresses: &self.host,
+                live_session_scopes: &self.live,
+            })
+        }
+    }
+
+    fn record(service: &str, remote: bool, remote_host: &str) -> LogindRecord {
+        LogindRecord {
+            service: service.to_owned(),
+            remote,
+            remote_host: remote_host.to_owned(),
+        }
+    }
+
+    #[test]
+    fn admits_an_ssh_login_from_an_allowlisted_host() {
+        assert_eq!(Case::ssh_login().run(), Verdict::Admit);
+    }
+
+    #[test]
+    fn refuses_a_foreign_uid() {
+        let case = Case {
+            peer_uid: 1001,
+            ..Case::ssh_login()
+        };
+        assert_eq!(case.run(), Verdict::Refuse(RefuseReason::ForeignUid));
+    }
+
+    #[test]
+    fn refuses_an_unreadable_cgroup() {
+        let case = Case {
+            cgroup: None,
+            ..Case::ssh_login()
+        };
+        assert_eq!(case.run(), Verdict::Refuse(RefuseReason::CgroupUnreadable));
+    }
+
+    #[test]
+    fn refuses_a_worker_unit() {
+        let case = Case {
+            cgroup: Some(
+                "/user.slice/user-1000.slice/user@1000.service/pohunek.slice/pohunek-7dfe7c984626.slice/pohunek-7dfe7c984626-sessions.slice/pohunek-7dfe7c984626-worker-s-01M8PE9MTE2XCGVFS70QDY4BMB-wn4m6fo3.service"
+                    .to_owned(),
+            ),
+            ..Case::ssh_login()
+        };
+        assert_eq!(
+            case.run(),
+            Verdict::Refuse(RefuseReason::CgroupNotLoginScope)
+        );
+    }
+
+    #[test]
+    fn refuses_an_app_slice_service() {
+        let case = Case {
+            cgroup: Some(
+                "/user.slice/user-1000.slice/user@1000.service/app.slice/app-gnome-terminal@2666-2ebf7.scope"
+                    .to_owned(),
+            ),
+            ..Case::ssh_login()
+        };
+        assert_eq!(
+            case.run(),
+            Verdict::Refuse(RefuseReason::CgroupNotLoginScope)
+        );
+    }
+
+    #[test]
+    fn refuses_a_local_desktop_session() {
+        let case = Case {
+            cgroup: Some("/user.slice/user-1000.slice/session-2.scope".to_owned()),
+            logind: Some(record("gdm-password", false, "")),
+            ..Case::ssh_login()
+        };
+        assert_eq!(case.run(), Verdict::Refuse(RefuseReason::NotSshdService));
+    }
+
+    #[test]
+    fn refuses_a_cgroup_outside_the_peers_user_slice() {
+        let case = Case {
+            cgroup: Some("/user.slice/user-1001.slice/session-5.scope".to_owned()),
+            ..Case::ssh_login()
+        };
+        assert_eq!(
+            case.run(),
+            Verdict::Refuse(RefuseReason::CgroupNotLoginScope)
+        );
+    }
+
+    #[test]
+    fn refuses_when_logind_cannot_attest_the_session() {
+        let case = Case {
+            logind: None,
+            ..Case::ssh_login()
+        };
+        assert_eq!(case.run(), Verdict::Refuse(RefuseReason::LogindUnavailable));
+    }
+
+    #[test]
+    fn refuses_a_non_sshd_service() {
+        let case = Case {
+            logind: Some(record("login", true, "203.0.113.7")),
+            ..Case::ssh_login()
+        };
+        assert_eq!(case.run(), Verdict::Refuse(RefuseReason::NotSshdService));
+    }
+
+    #[test]
+    fn refuses_a_local_login() {
+        let case = Case {
+            logind: Some(record(SSHD_SERVICE, false, "")),
+            ..Case::ssh_login()
+        };
+        assert_eq!(case.run(), Verdict::Refuse(RefuseReason::NotRemote));
+    }
+
+    #[test]
+    fn refuses_a_hostname_remote_host() {
+        let case = Case {
+            logind: Some(record(SSHD_SERVICE, true, "lab.example.net")),
+            ..Case::ssh_login()
+        };
+        assert_eq!(case.run(), Verdict::Refuse(RefuseReason::RemoteHostNotIp));
+    }
+
+    #[test]
+    fn refuses_an_unlisted_remote_host() {
+        let case = Case {
+            logind: Some(record(SSHD_SERVICE, true, "198.51.100.9")),
+            ..Case::ssh_login()
+        };
+        assert_eq!(
+            case.run(),
+            Verdict::Refuse(RefuseReason::RemoteHostUnlisted)
+        );
+    }
+
+    #[test]
+    fn refuses_loopback_even_when_listed() {
+        for host in ["127.0.0.1", "::1"] {
+            let case = Case {
+                logind: Some(record(SSHD_SERVICE, true, host)),
+                allow: vec![host.parse::<IpAddr>().expect("parse ip")],
+                ..Case::ssh_login()
+            };
+            assert_eq!(
+                case.run(),
+                Verdict::Refuse(RefuseReason::LoopbackRefused),
+                "{host}"
+            );
+        }
+    }
+
+    #[test]
+    fn refuses_the_hosts_own_address_even_when_listed() {
+        let case = Case {
+            logind: Some(record(SSHD_SERVICE, true, "198.18.0.5")),
+            allow: vec!["198.18.0.5".parse::<IpAddr>().expect("parse ip")],
+            host: vec!["198.18.0.5".parse::<IpAddr>().expect("parse ip")],
+            ..Case::ssh_login()
+        };
+        assert_eq!(case.run(), Verdict::Refuse(RefuseReason::OwnAddressRefused));
+    }
+
+    #[test]
+    fn refuses_a_scope_shared_with_a_live_session() {
+        let case = Case {
+            live: vec![ScopeId {
+                user: 1000,
+                session: "5".to_owned(),
+            }],
+            ..Case::ssh_login()
+        };
+        assert_eq!(
+            case.run(),
+            Verdict::Refuse(RefuseReason::SharedWithLiveSession)
+        );
+    }
+
+    #[test]
+    fn a_live_session_in_another_users_scope_does_not_block() {
+        let case = Case {
+            live: vec![ScopeId {
+                user: 1001,
+                session: "5".to_owned(),
+            }],
+            ..Case::ssh_login()
+        };
+        assert_eq!(case.run(), Verdict::Admit);
+    }
+
+    #[test]
+    fn parses_a_session_scope() {
+        assert_eq!(
+            session_scope("/user.slice/user-1000.slice/session-5.scope"),
+            Some(ScopeId {
+                user: 1000,
+                session: "5".to_owned(),
+            })
+        );
+        assert_eq!(
+            session_scope("/user.slice/user-1000.slice/session-c1.scope"),
+            Some(ScopeId {
+                user: 1000,
+                session: "c1".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_other_cgroup_shapes() {
+        assert_eq!(session_scope(""), None);
+        assert_eq!(session_scope("/user.slice"), None);
+        assert_eq!(
+            session_scope("/user.slice/user-1000.slice/session-5.scope/sub.slice"),
+            None
+        );
+        assert_eq!(session_scope("/system.slice/sshd.service"), None);
+        assert_eq!(
+            session_scope("/user.slice/user@1000.service/pohunek.slice/pohunek-x.service"),
+            None
+        );
+        assert_eq!(
+            session_scope("/user.slice/user-x.slice/session-5.scope"),
+            None
+        );
+        assert_eq!(
+            session_scope("/user.slice/user-1000.slice/session-.scope"),
+            None
+        );
+    }
+
+    #[test]
+    fn parses_ip_literals() {
+        let values = vec!["203.0.113.7".to_owned(), "2001:db8::5".to_owned()];
+        assert_eq!(
+            parse_allowlist(&values).expect("parse allowlist"),
+            vec![
+                "203.0.113.7".parse::<IpAddr>().expect("parse ip"),
+                "2001:db8::5".parse::<IpAddr>().expect("parse ip"),
+            ]
+        );
+    }
+
+    #[test]
+    fn fails_fast_on_a_hostname_and_on_a_port_suffix() {
+        let values = vec!["lab.example.net".to_owned()];
+        assert!(parse_allowlist(&values).is_err());
+        let values = vec!["203.0.113.7:22".to_owned()];
+        assert!(parse_allowlist(&values).is_err());
+    }
+
+    #[test]
+    fn fails_fast_without_values() {
+        let values: Vec<String> = Vec::new();
+        assert!(parse_allowlist(&values).is_err());
+    }
+}
