@@ -17,7 +17,8 @@
 //! admit or refuse-with-reason. The side-effecting capture (peer credentials,
 //! pidfd liveness, cgroup read, logind lookup) lives beside it and feeds it.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::os::fd::RawFd;
 
 use anyhow::{bail, Result};
 
@@ -236,11 +237,276 @@ pub fn parse_allowlist(values: &[String]) -> Result<Vec<IpAddr>> {
     Ok(hosts)
 }
 
+/// The peer facts captured from an accepted connection before any byte is
+/// read. The refusal paths keep the peer credentials: a refusal is always
+/// logged with the peer pid and a reason.
+#[derive(Debug, Clone)]
+pub struct PeerCtx {
+    /// The peer process id from `SO_PEERCRED`.
+    pub pid: u32,
+    /// The peer uid from `SO_PEERCRED`.
+    pub uid: u32,
+    /// The peer's cgroup path; `None` when `/proc/<pid>/cgroup` could not be
+    /// read (fail closed).
+    pub cgroup_path: Option<String>,
+    /// The peer session's logind record; `None` when logind could not attest
+    /// the session (fail closed).
+    pub logind: Option<LogindRecord>,
+}
+
+/// Why the peer could not be captured. Every failure fails closed: the
+/// connection is never admitted on a capture error.
+#[derive(Debug, Clone)]
+pub enum CaptureFailure {
+    /// `SO_PEERCRED` could not be read; the peer pid is unknown.
+    Peercred(String),
+    /// `SO_PEERPIDFD` could not be read, so the check cannot guard against
+    /// pid reuse.
+    Pidfd {
+        /// The peer pid from `SO_PEERCRED`.
+        pid: u32,
+        /// The `errno` text.
+        error: String,
+    },
+    /// The peer process exited while the check ran.
+    Exited {
+        /// The peer pid.
+        pid: u32,
+    },
+    /// The pidfd does not refer to the peer process.
+    PidMismatch {
+        /// The peer pid from `SO_PEERCRED`.
+        pid: u32,
+        /// The pid the pidfd names.
+        pidfd_pid: u32,
+    },
+    /// `/proc/<pid>/cgroup` could not be read.
+    Cgroup {
+        /// The peer pid.
+        pid: u32,
+        /// The `errno` text.
+        error: String,
+    },
+}
+
+/// `SO_PEERCRED` as a `#[repr(C)]` struct.
+///
+/// `libc` does not expose `struct ucred` for linux gnu, so the shape is
+/// declared here: pid first, then uid and gid, all as the kernel's `ucred`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct Ucred {
+    pid: libc::pid_t,
+    uid: libc::uid_t,
+    gid: libc::gid_t,
+}
+
+/// An owned pidfd; closed when it drops.
+struct Pidfd(RawFd);
+
+impl Drop for Pidfd {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is a pidfd returned by the kernel and owned by
+        // this struct; closing it here returns the descriptor.
+        unsafe {
+            libc::close(self.0);
+        }
+    }
+}
+
+/// Read the peer credentials of an accepted connection.
+fn peercred(fd: RawFd) -> Result<Ucred, CaptureFailure> {
+    let mut cred = Ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut len = std::mem::size_of::<Ucred>() as libc::socklen_t;
+    let rc = unsafe {
+        // SAFETY: `cred` is a writable buffer of `Ucred` size, `fd` a socket
+        // descriptor, and `len` tracks the buffer size in and out.
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            std::ptr::addr_of_mut!(cred).cast(),
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(CaptureFailure::Peercred(
+            std::io::Error::last_os_error().to_string(),
+        ));
+    }
+    Ok(cred)
+}
+
+/// Read the pidfd the kernel pins for the peer of `fd`. The pidfd keeps the
+/// peer process identity stable while the check runs, so a pid cannot be
+/// reused under it.
+fn peer_pidfd(fd: RawFd, pid: u32) -> Result<RawFd, CaptureFailure> {
+    let mut pidfd: libc::c_int = -1;
+    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    let rc = unsafe {
+        // SAFETY: `pidfd` is a writable buffer the size of an `int`; the
+        // value on success is a descriptor we now own.
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_PEERPIDFD,
+            std::ptr::addr_of_mut!(pidfd).cast(),
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(CaptureFailure::Pidfd {
+            pid,
+            error: std::io::Error::last_os_error().to_string(),
+        });
+    }
+    Ok(pidfd as RawFd)
+}
+
+/// The pid the pidfd names, read from `/proc/self/fdinfo/<fd>`; `None` when
+/// the line is missing.
+fn pidfd_pid(pidfd: &Pidfd) -> Option<u32> {
+    let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", pidfd.0)).ok()?;
+    for line in info.lines() {
+        if let Some(value) = line.strip_prefix("Pid:") {
+            return value.trim().parse::<u32>().ok();
+        }
+    }
+    None
+}
+
+/// Whether the peer process has exited: a pidfd becomes readable when its
+/// process dies, and a zero-timeout poll reports it without blocking.
+fn poll_exited(pidfd: &Pidfd) -> Result<bool, std::io::Error> {
+    let mut fds = libc::pollfd {
+        fd: pidfd.0 as libc::c_int,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let rc = unsafe {
+        // SAFETY: `fds` is one pollfd for a valid pidfd and a zero timeout.
+        libc::poll(std::ptr::addr_of_mut!(fds), 1, 0)
+    };
+    if rc < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // Any event on a pidfd means the process exited (or the pidfd is broken);
+    // either way the check fails closed.
+    Ok(rc > 0)
+}
+
+/// The peer's cgroup path from `/proc/<pid>/cgroup`: the `0::` v2 line.
+fn cgroup_path(pid: u32) -> std::io::Result<String> {
+    let raw = std::fs::read_to_string(format!("/proc/{pid}/cgroup"))?;
+    for line in raw.lines() {
+        if let Some(path) = line.strip_prefix("0::") {
+            return Ok(path.to_owned());
+        }
+    }
+    Err(std::io::Error::other(
+        "no cgroup v2 line in /proc/<pid>/cgroup",
+    ))
+}
+
+/// Capture the peer facts of an accepted connection: the uid, the pid, a
+/// pidfd-guarded liveness check and the cgroup path, all before any byte is
+/// read. `SO_PEERPIDFD` pins the peer process while the check runs.
+pub fn capture(fd: RawFd) -> Result<PeerCtx, CaptureFailure> {
+    let cred = peercred(fd)?;
+    let pid = cred.pid.max(0) as u32;
+    let pidfd = Pidfd(peer_pidfd(fd, pid)?);
+    if let Some(pidfd_pid) = pidfd_pid(&pidfd) {
+        if pidfd_pid != pid {
+            return Err(CaptureFailure::PidMismatch { pid, pidfd_pid });
+        }
+    }
+    if let Err(error) = poll_exited(&pidfd) {
+        return Err(CaptureFailure::Pidfd {
+            pid,
+            error: error.to_string(),
+        });
+    }
+    if poll_exited(&pidfd).unwrap_or(true) {
+        return Err(CaptureFailure::Exited { pid });
+    }
+    let cgroup = match cgroup_path(pid) {
+        Ok(path) => path,
+        Err(error) => {
+            return Err(CaptureFailure::Cgroup {
+                pid,
+                error: error.to_string(),
+            });
+        }
+    };
+    Ok(PeerCtx {
+        pid,
+        uid: cred.uid,
+        cgroup_path: Some(cgroup),
+        logind: None,
+    })
+}
+
+/// The host's own addresses, from `getifaddrs`. A remote host equal to one is
+/// refused even when it is on the allowlist.
+pub fn host_addresses() -> std::io::Result<Vec<IpAddr>> {
+    let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+    let rc = unsafe {
+        // SAFETY: `head` receives an allocated list owned by the caller and
+        // freed below with `freeifaddrs`.
+        libc::getifaddrs(std::ptr::addr_of_mut!(head))
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut hosts = Vec::new();
+    let mut current = head;
+    while !current.is_null() {
+        // SAFETY: `current` walks the list `getifaddrs` returned; each entry
+        // lives until `freeifaddrs` at the end of this function.
+        let ifa = unsafe { &*current };
+        if !ifa.ifa_addr.is_null() {
+            // SAFETY: `ifa_addr` is a `sockaddr` that glibc allocated with
+            // enough room for the family-specific shape.
+            let family = unsafe { (*ifa.ifa_addr).sa_family } as libc::c_int;
+            match family {
+                libc::AF_INET => {
+                    // SAFETY: the address claims AF_INET, so it is the
+                    // `sockaddr_in` shape.
+                    let sin = unsafe { &*ifa.ifa_addr.cast::<libc::sockaddr_in>() };
+                    hosts.push(IpAddr::V4(Ipv4Addr::from(u32::from_be(
+                        sin.sin_addr.s_addr,
+                    ))));
+                }
+                libc::AF_INET6 => {
+                    // SAFETY: the address claims AF_INET6, so it is the
+                    // `sockaddr_in6` shape.
+                    let sin6 = unsafe { &*ifa.ifa_addr.cast::<libc::sockaddr_in6>() };
+                    hosts.push(IpAddr::V6(Ipv6Addr::from(sin6.sin6_addr.s6_addr)));
+                }
+                _ => {}
+            }
+        }
+        current = ifa.ifa_next;
+    }
+    // SAFETY: `head` is the list from `getifaddrs` above; freeing it is
+    // required and cannot be done by a guard.
+    unsafe {
+        libc::freeifaddrs(head);
+    }
+    hosts.sort();
+    hosts.dedup();
+    Ok(hosts)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        decide, parse_allowlist, session_scope, Decision, LogindRecord, RefuseReason, ScopeId,
-        Verdict, SSHD_SERVICE,
+        capture, decide, host_addresses, parse_allowlist, session_scope, CaptureFailure, Decision,
+        LogindRecord, RefuseReason, ScopeId, Verdict, SSHD_SERVICE,
     };
     use std::net::IpAddr;
 
@@ -536,5 +802,53 @@ mod tests {
     fn fails_fast_without_values() {
         let values: Vec<String> = Vec::new();
         assert!(parse_allowlist(&values).is_err());
+    }
+
+    #[test]
+    fn captures_a_socketpair_peer() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixStream;
+
+        let (a, _b) = UnixStream::pair().expect("socket pair");
+        let ctx = capture(a.as_raw_fd()).expect("capture the peer");
+        assert_eq!(ctx.pid, std::process::id());
+        assert_eq!(ctx.uid, unsafe { libc::geteuid() });
+        assert!(ctx.cgroup_path.is_some());
+    }
+
+    #[test]
+    fn captures_a_listener_accept() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixListener;
+
+        let path = std::path::PathBuf::from(format!(
+            "/tmp/pohunek-rex-admission-{}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).expect("bind listener");
+        let peer = std::os::unix::net::UnixStream::connect(&path).expect("connect");
+        let (accepted, _addr) = listener.accept().expect("accept");
+        drop(listener);
+        drop(peer);
+        std::fs::remove_file(&path).expect("remove socket");
+        let ctx = capture(accepted.as_raw_fd()).expect("capture the peer");
+        assert_eq!(ctx.pid, std::process::id());
+        assert_eq!(ctx.uid, unsafe { libc::geteuid() });
+    }
+
+    #[test]
+    fn capture_fails_closed_on_a_bad_fd() {
+        assert!(matches!(capture(-1), Err(CaptureFailure::Peercred(_))));
+    }
+
+    #[test]
+    fn host_addresses_are_parsed_and_deduped() {
+        let hosts = host_addresses().expect("enumerate addresses");
+        assert!(!hosts.is_empty());
+        let mut sorted = hosts.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(hosts, sorted);
     }
 }
