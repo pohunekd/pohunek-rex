@@ -112,24 +112,35 @@ local function select_session(session_id)
   end
 end
 
-local function apply(op)
+local function apply(op, created)
   if op.op == "CreateSession" then
-    local created, err = rex.call("session.create", {
+    local made, err = rex.call("session.create", {
       label = op.label,
       initial_windows = {
         { window_label = op.window_label, layout = term(op.argv) },
       },
     })
-    if created == nil then
+    if made == nil then
       error("pohunek-rex: session.create failed: " .. tostring(err), 0)
     end
-    select_session(created.session_id)
+    select_session(made.session_id)
+    return made.session_id
   elseif op.op == "FocusOrNewWindow" then
-    local view = view_of(op.rex_session_id)
+    -- A batch that opens a whole tree names the session the first op creates
+    -- as `$created`, because this crate had no id when it built the op.
+    local session_id = op.rex_session_id
+    if session_id == "$created" then
+      if created == nil then
+        error("pohunek-rex: op names $created before any session was created", 0)
+      end
+      session_id = created
+    end
+
+    local view = view_of(session_id)
     local window_id = find_window(view, op.window_label)
     if window_id ~= nil then
       local _, focus_err = rex.session.focus_window{
-        session_id = op.rex_session_id,
+        session_id = session_id,
         window_id = window_id,
       }
       if focus_err ~= nil then
@@ -137,7 +148,7 @@ local function apply(op)
       end
     else
       local _, new_err = rex.session.new_window{
-        session_id = op.rex_session_id,
+        session_id = session_id,
         window_label = op.window_label,
         layout = term(op.argv),
       }
@@ -145,9 +156,27 @@ local function apply(op)
         error("pohunek-rex: new_window failed: " .. tostring(new_err), 0)
       end
     end
-    select_session(op.rex_session_id)
+    select_session(session_id)
+    return session_id
   else
     error("pohunek-rex: unknown op " .. tostring(op.op), 0)
+  end
+end
+
+-- Runs one op batch and applies it in order, because `open-tree` builds on the
+-- session its first op creates.
+local function apply_ops(args)
+  -- `session.list` answers { sessions = { { session_id, label } } }; the binary
+  -- reads either that or a bare array, and an entry keyed `id`.
+  local rex_sessions, list_err = rex.call("session.list")
+  if rex_sessions == nil then
+    error("pohunek-rex: session.list failed: " .. tostring(list_err), 0)
+  end
+
+  local opened = run(args, rex.json.encode{ rex_sessions = rex_sessions })
+  local created
+  for _, op in ipairs(opened.ops) do
+    created = apply(op, created)
   end
 end
 
@@ -163,12 +192,13 @@ local function unanswered(what, why, detail)
   end
 end
 
--- The action takes a session id so a script or the CLI can run it with nobody
--- there to answer the picker.
-local function action_sessions(_, args)
+-- Picks a session from `kind` (`sessions` or `tree`) and applies the ops of
+-- `subcommand` (`open` or `open-tree`). A session id in the arguments skips the
+-- picker, so a script or the CLI can run this with nobody there to answer it.
+local function pick_and_open(kind, subcommand, args)
   local session_id = args.session_id
   if session_id == nil then
-    local picker = run({ "sessions" })
+    local picker = run({ kind })
     local why, detail
     session_id, why, detail = rex.ui.pick{
       title = picker.title,
@@ -181,17 +211,21 @@ local function action_sessions(_, args)
     end
   end
 
-  -- `session.list` answers { sessions = { { session_id, label } } }; the binary
-  -- reads either that or a bare array, and an entry keyed `id`.
-  local rex_sessions, list_err = rex.call("session.list")
-  if rex_sessions == nil then
-    error("pohunek-rex: session.list failed: " .. tostring(list_err), 0)
-  end
+  apply_ops({ subcommand, session_id })
+end
 
-  local opened = run({ "open", session_id }, rex.json.encode{ rex_sessions = rex_sessions })
-  for _, op in ipairs(opened.ops) do
-    apply(op)
-  end
+local function action_sessions(_, args)
+  pick_and_open("sessions", "open", args)
+end
+
+-- The whole tree, indented: the picked session opens in its root's tab.
+local function action_tree(_, args)
+  pick_and_open("tree", "open", args)
+end
+
+-- A root and everything alive under it: one window per live session.
+local function action_open_tree(_, args)
+  pick_and_open("tree", "open-tree", args)
 end
 
 local function action_doctor()
@@ -296,6 +330,22 @@ function M.setup(given)
   }
 
   rex.action{
+    name = "pohunek_tree",
+    title = "Pohunek: Session Tree",
+    description = "Pick a session from the spawned_by tree and attach it in its root's tab.",
+    args = { session_id = "string?" },
+    run = action_tree,
+  }
+
+  rex.action{
+    name = "pohunek_open_tree",
+    title = "Pohunek: Open Tree",
+    description = "Pick a root and attach it with a window for every live session under it.",
+    args = { session_id = "string?" },
+    run = action_open_tree,
+  }
+
+  rex.action{
     name = "pohunek_new",
     title = "Pohunek: New Session",
     description = "Start a Pohunek session of any runtime in a new Rex tab.",
@@ -313,8 +363,23 @@ function M.setup(given)
   -- shortcut [rexdocs: Key Modes].
   rex.bind(cfg.mode_key, "client.mode.enter", { name = "pohunek", once = true })
   rex.bind("pohunek/s", "pohunek_sessions")
+  rex.bind("pohunek/t", "pohunek_tree")
+  rex.bind("pohunek/o", "pohunek_open_tree")
   rex.bind("pohunek/n", "pohunek_new")
   rex.bind("pohunek/d", "pohunek_doctor")
+
+  -- A restarted Rex hands a pane its saved program back, and a resume rule is
+  -- what says that program may be `pohunek attach <id>` again. Attach panes
+  -- carry no flags (plan D-7), so the rule lists none.
+  --
+  -- Rex 0.1.0-preview.25 takes only `command` and `flags` here: it drops a rule
+  -- that names `detect`, and it takes no `prefix` on `rex.match.id`. Measured
+  -- on that build, the rule was in force yet `program_resume_records` stayed
+  -- empty for an attach block and a restarted server put a plain shell in the
+  -- window, so `detect` is what this needs and the rule is ready for it.
+  rex.set("resume.trust.pohunek_attach", {
+    command = { "pohunek", "attach", rex.match.id },
+  })
 
   return M
 end

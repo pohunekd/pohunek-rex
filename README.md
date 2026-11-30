@@ -46,13 +46,15 @@ rex config reload
 | Action | Title | What it does |
 | --- | --- | --- |
 | `pohunek_sessions` | Pohunek: Sessions | Lists every Pohunek session, blocked first, then working, then idle, newest first inside each group. Picking one attaches it in a Rex tab; picking the same one again focuses that tab instead of opening a second. |
+| `pohunek_tree` | Pohunek: Session Tree | Lists the sessions as the `spawned_by` tree, each child indented under its parent and marked with `›`, and naming how many sessions hang under it. Picking one attaches it in its root's tab. |
+| `pohunek_open_tree` | Pohunek: Open Tree | The same tree, but picking a session opens its root's tab and one window for every live session under that root, labelled `"<parent> › <child> [<short id>]"`. |
 | `pohunek_new` | Pohunek: New Session | Asks for a runtime, a project, a branch and a name, then opens a tab that starts the session and attaches to it. |
 | `pohunek_doctor` | Pohunek: Doctor | Shows the checks of `pohunek-rex doctor`. |
 
 `mode_key` enters a one shot `pohunek` mode: `s` opens the sessions picker,
-`n` starts a new session and `d` the doctor. Both pickers are also in the
-command palette, and the sessions action takes an optional `session_id`, so it
-can run without a person:
+`t` the tree, `o` opens a whole tree, `n` starts a new session and `d` the
+doctor. Every picker is also in the command palette, and the session actions
+take an optional `session_id`, so they can run without a person:
 
 ```sh
 rex do ~/.config/rex/init.lua --action pohunek_sessions session_id=s-01M8NYQM0MYPR3BXMZ4FRBBZH8
@@ -69,17 +71,40 @@ session exists.
 A Pohunek session becomes a Rex session labelled `"<display name> [<short id>]"`,
 where the short id is the first 12 characters of the Pohunek id. A child session
 opens in its root's Rex session, because attaching is what a tab can do; the
-subsession tree comes later.
+`pohunek_tree` and `pohunek_open_tree` actions are how the subsession tree shows
+up, and only a session whose `state` is `running` gets a window of its own.
 
 Each Rex action has 30 seconds, so every call passes the configured
 `exec_timeout_s` to `rex.exec`, and `setup` refuses a value of 30 or more.
 
 ## Resume after a restart
 
-Attach tabs run `pohunek attach <id>` with no shell in front of it. That is the
-command line a Rex resume rule matches, so a tab comes back after a Rex server
-restart while the agent keeps its PID, and Pohunek's own reconnect brings the
-screen back.
+Attach tabs run `pohunek attach <id>` with no shell in front of it, and `setup`
+installs the rule that lets Rex run that command again:
+
+```lua
+rex.set("resume.trust.pohunek_attach", {
+  command = { "pohunek", "attach", rex.match.id },
+})
+```
+
+Rex 0.1.0-preview.25 accepts that rule but not the two fields the fuller form
+needs: `prefix` on `rex.match.id`, and `detect`, the field that makes a program
+without a resume protocol of its own be recorded. Measured on that build: after
+`rex server stop` and a start, the windows came back with a plain shell in them,
+`program_resume_records` of the attach blocks was empty, `pohunek session list`
+kept the same pids, and nothing was created a second time. On a Rex that has
+`detect`, the rule becomes
+
+```lua
+rex.set("resume.trust.pohunek_attach", {
+  command = { "pohunek", "attach", rex.match.id{ prefix = "s-" } },
+  detect = true,
+})
+```
+
+which also covers a tab that started as `pohunek-rex new …` and became
+`pohunek attach`.
 
 ## Troubleshooting
 
@@ -91,10 +116,12 @@ It prints one JSON object with five checks: that `--pohunek-bin` is executable,
 that it is the same file PATH finds for `pohunek`, that `XDG_RUNTIME_DIR` is set,
 that `POHUNEK_SESSION_ID` is absent, and that `pohunek session list` answers.
 
-The other three commands are `sessions`, `runtimes` and `projects`, which print
-the picker payloads, and `open <session-id>`, which reads `{"rex_sessions": ...}`
-on stdin and prints the ops the Lua module applies. These print one JSON object
-on stdout and exit 0; a failure prints one line on stderr and exits 1.
+The other commands are `sessions`, `tree`, `runtimes` and `projects`, which print
+the picker payloads, `open <session-id>`, which reads `{"rex_sessions": ...}`
+on stdin and prints the ops the Lua module applies for one session, and
+`open-tree <session-id>`, which prints the ops for that session's root and every
+live session under it. These print one JSON object on stdout and exit 0; a
+failure prints one line on stderr and exits 1.
 
 If a tab shows `pohunek: command not found`, the Rex server cannot see `pohunek`
 on its PATH. If a tab closes at once, `pohunek attach` exited: run it by hand

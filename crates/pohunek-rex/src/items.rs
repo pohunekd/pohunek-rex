@@ -3,6 +3,7 @@
 use serde::Serialize;
 
 use crate::model::{Project, Runtime, Session};
+use crate::tree::Node;
 
 /// The most items a Rex picker accepts.
 pub const PICKER_ITEM_LIMIT: usize = 2000;
@@ -90,6 +91,12 @@ pub fn project_items(projects: &[Project]) -> Vec<PickItem> {
     items
 }
 
+/// The sessions as a tree: a child is indented two spaces per level and marked
+/// with a `›`, and a row names how many sessions hang under it.
+pub fn tree_items(nodes: &[Node<'_>]) -> Vec<PickItem> {
+    nodes.iter().map(tree_item).collect()
+}
+
 /// The sort group of a session; an absent or unknown activity sorts last.
 fn rank(session: &Session) -> u8 {
     match session.activity.as_deref() {
@@ -113,6 +120,23 @@ fn item(session: &Session) -> PickItem {
         detail: detail(session),
         icon: "terminal",
     }
+}
+
+fn tree_item(node: &Node<'_>) -> PickItem {
+    let mut item = item(node.session);
+    let marker = if node.depth > 0 { "› " } else { "" };
+    item.title = format!(
+        "{}{}{}",
+        "  ".repeat(node.depth),
+        marker,
+        node.session.display_name()
+    );
+    if let Some(children) = node.session.children.filter(|count| *count > 0) {
+        if let Some(subtitle) = item.subtitle.as_mut() {
+            subtitle.push_str(&format!(" · children: {children}"));
+        }
+    }
+    item
 }
 
 /// The end of the row: the activity, why it is blocked, or the state when the

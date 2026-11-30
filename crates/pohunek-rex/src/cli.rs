@@ -22,10 +22,20 @@ pub struct Cli {
 pub enum Command {
     /// Print the Pohunek sessions picker: title and items.
     Sessions,
+    /// Print the session tree picker: title and items indented by depth.
+    Tree,
     /// Print the Rex ops that open one session, read from stdin.
     Open {
         /// Pohunek session id, as `sessions` prints it.
         session_id: String,
+    },
+    /// Print the Rex ops that open a session and every live session under it,
+    /// read from stdin.
+    ///
+    /// The id may be any session of a tree; ops are built for its root.
+    OpenTree {
+        /// Pohunek session id of a root, or of anything under it.
+        root_id: String,
     },
     /// Print the runtime picker: title and items.
     Runtimes,

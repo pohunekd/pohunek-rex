@@ -62,12 +62,11 @@ pub struct Session {
     pub branch: Option<String>,
     #[serde(default)]
     pub spawned_by: Option<SpawnedBy>,
-    /// Kept with the rest of the payload: the tree view of A3 reads it.
-    #[allow(dead_code)]
+    /// How many sessions hang under this one; the tree view shows it.
     #[serde(default)]
     pub children: Option<u32>,
-    /// Kept with the rest of the payload: nothing in A1 orders by it.
-    #[allow(dead_code)]
+    /// RFC 3339, so two values compare lexically in time order; the tree orders
+    /// by it.
     #[serde(default)]
     pub created_at: String,
     /// RFC 3339, so two values compare lexically in time order.
