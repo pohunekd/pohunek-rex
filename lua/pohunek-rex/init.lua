@@ -89,13 +89,17 @@ end
 -- `{ view, client_id }`, where `view` is the snapshot `session.view` returns, so
 -- a session this connection does not hold yet is attached here, which is also
 -- where the client is moved right after.
+--
+-- Every call here goes through `rex.call`, because Rex 0.1.0-preview.25 has no
+-- `rex.session` helper table: `pairs(rex.session)` is empty and indexing it
+-- returns nil, measured in a server-side action through `client.action`.
 local function view_of(session_id)
-  local view, view_err = rex.session.view{ session_id = session_id }
+  local view, view_err = rex.call("session.view", { session_id = session_id })
   if view ~= nil then
     return view
   end
 
-  local attached, attach_err = rex.session.attach{ session_id = session_id }
+  local attached, attach_err = rex.call("session.attach", { session_id = session_id })
   if attached == nil or attached.view == nil then
     error(
       "pohunek-rex: session.view failed: "
@@ -145,19 +149,19 @@ local function apply(op, created)
     local view = view_of(session_id)
     local window_id = find_window(view, op.window_label)
     if window_id ~= nil then
-      local _, focus_err = rex.session.focus_window{
+      local _, focus_err = rex.call("session.focus_window", {
         session_id = session_id,
         window_id = window_id,
-      }
+      })
       if focus_err ~= nil then
         error("pohunek-rex: focus_window failed: " .. tostring(focus_err), 0)
       end
     else
-      local _, new_err = rex.session.new_window{
+      local _, new_err = rex.call("session.new_window", {
         session_id = session_id,
         window_label = op.window_label,
         layout = term(op.argv),
-      }
+      })
       if new_err ~= nil then
         error("pohunek-rex: new_window failed: " .. tostring(new_err), 0)
       end
@@ -285,16 +289,22 @@ local function action_diff(ctx, args)
   end
 
   local request = {
+    -- `session.new_split` requires the session, and the action context names it
+    -- (measured: ctx carries session_id, block_id, client_id and origin).
+    session_id = ctx.session_id,
     direction = "vertical",
     side = "after",
     layout = term(argv, true),
   }
+  if request.session_id == nil then
+    error("pohunek-rex: diff needs a session context to split a pane", 0)
+  end
   -- Without a block to split beside, the server splits the focused block.
   if ctx.block_id ~= nil then
     request.anchor_id = ctx.block_id
   end
 
-  local split, err = rex.session.new_split(request)
+  local split, err = rex.call("session.new_split", request)
   if split == nil then
     error("pohunek-rex: new_split failed: " .. tostring(err), 0)
   end
