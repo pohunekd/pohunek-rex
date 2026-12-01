@@ -267,17 +267,20 @@ deployment and a running one are not the same thing:
   byte: build, skip the `install -m` line, restart, and the previous build keeps
   serving while every path-based check stays green. A missing unit file, another
   config, another build, or an `ExecStart` with no `--config` all fail.
-- `service` asks systemd about the unit *name*. When systemd resolves a
-  different file than the one next to this config - a lab prefix against the
-  host service - it fails and names both paths. When the unit changed on disk
-  without a `daemon-reload` it fails. Then it reads `UnitFileState`,
-  `ActiveState` and `SubState`: `active` is `ok`; `activating` with
-  `auto-restart` is a crash loop, which is the only `activating` this unit
+- `service` asks systemd about the unit *name*. Until the owner runs
+  `systemctl --user link` and `daemon-reload`, systemd knows no unit under that
+  name and the check fails with those two commands; a unit that is linked but
+  not enabled is `ok` with the `enable --now` hint, because a unit the owner
+  linked and left disabled cannot be told apart from one meant to stay manual.
+  When systemd resolves a different file than the one next to this config - a
+  lab prefix against the host service - it fails and names both paths. When the
+  unit changed on disk without a `daemon-reload` it fails. Then it reads
+  `UnitFileState`, `ActiveState` and `SubState`: `active` is `ok`; `activating`
+  with `auto-restart` is a crash loop, which is the only `activating` this unit
   (`Type=simple`, `Restart=on-failure`) shows, so it fails with the restart
-  count and the `journalctl` command; a unit that was never enabled is `ok` with
-  the `enable --now` command, because `doctor` runs during the install before
-  the owner enables it; a unit that is enabled but not running, `masked`, or
-  unparsable fails. Drop-ins are named, because this check does not read them.
+  count and the `journalctl` command; a unit that is enabled but not running,
+  `masked`, or unparsable fails. Drop-ins are named, because this check does not
+  read them.
 - `fresh` takes the `MainPID` systemd reports and compares `/proc/<pid>/exe`
   with the binary the unit names. A path with a ` (deleted)` suffix means the
   file was replaced under the running process, so the service is a previous
@@ -286,6 +289,11 @@ deployment and a running one are not the same thing:
   nothing stale to report. Comparing the process rather than the socket's mtime
   is what keeps `fresh` right after a `restart`, which returns at the fork, and
   after a `cp -p` of a new binary.
+
+`install` never runs `doctor`: it writes the files and prints the commands the
+owner runs. So `doctor` runs when the owner asks, after the install and after an
+upgrade, and it reports the state it finds - including the state before the
+owner has linked and enabled the unit.
 
 ### Upgrade it
 

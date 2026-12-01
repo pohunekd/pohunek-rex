@@ -259,8 +259,11 @@ fn check_service(config_path: &Path, fields: &[(String, String)]) -> Check {
 ///
 /// A unit that is enabled but not running fails: the owner asked for it with
 /// `enable --now`, so a stopped service is a broken deployment and not a
-/// choice. A unit that was never enabled is not a failure yet, because `doctor`
-/// runs during the install before the owner enables it.
+/// choice. A unit that was never enabled is `ok` with the hint: `install` never
+/// runs `doctor`, so the linked-but-not-enabled state is one the owner may well
+/// be in, and a unit left disabled and one meant to stay manual look the same
+/// from here. The never-linked state is a failure, and it is the one that
+/// caught the real install gap, so the docs follow the code, not the reverse.
 ///
 /// `activating` is not "still starting" in this unit: it is `Type=simple` with
 /// `Restart=on-failure`, so a first start goes straight to `active` and the only
@@ -705,7 +708,7 @@ mod tests {
     }
 
     /// A running unit is fine, an enabled unit that is not running is broken,
-    /// and a unit that was never enabled is simply not enabled yet.
+    /// and a unit the owner linked but never enabled is `ok` with the hint.
     #[test]
     fn the_service_verdict_tells_running_from_enabled_but_dead() {
         assert!(service_verdict("enabled", "active", "running", "0", "Wed 2026-12-01").is_ok());
