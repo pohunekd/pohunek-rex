@@ -277,16 +277,14 @@ that says what to do instead, because Rex.app shows it.
 | `block.method` `resize` | Served: resizes the Pohunek session and announces the new size on every open data stream of the block. |
 | `block.method` `ports` | `{"status": "unsupported", "ports": [], "processes": []}`: the bridge cannot read the listening sockets of a Pohunek session, and the schema has a value for that. |
 | `block.event` `focus` | A no-op. |
-| `block.event` `key`, `paste` | Served: the event is encoded into the bytes a terminal writes and goes into the session through the same path `block.method write` uses. Cursor and function keys follow the program's own modes (application cursor keys, keypad), a paste is bracketed when the program asked for it, and a released key writes nothing. |
+| `block.event` `key`, `paste` | Served: the event is encoded into the bytes a terminal writes and goes into the session through this client's own data stream, which typing needs (a `session.input` write would append a carriage return and submit the line). Cursor and function keys follow the program's own modes (application cursor keys), a paste is bracketed when the program asked for it and always has its control characters removed, and a released key writes nothing. |
 | `block.event` `mouse`, `wheel` | Served only while the program asks for mouse reporting (`ESC [ ? 1000 h` and friends); otherwise the click is the client's own selection and nothing is written. SGR, urxvt and the three-byte encoding are followed; only a vertical wheel is encoded. |
 | `client.key` | Refused: it is the key-binding path, which the Lua scripts of a Rex server own, and the bridge has no scripts. Rex.app types through `block.event`. |
 | `session.focus_window`, `session.focus_block` | Answered locally: the bridge keeps no focus of its own, so it remembers the window for that client's `session.view` and returns the session's revision. |
 | `server.status`, `server.whoami`, `server.version`, `hosts.list`, `block_creator.list`, `client.keymap` | Served from the bridge's own state: the bootstrap status object, the admitted peer, this build, an empty host list with its hash, one terminal creator, an empty keymap. |
 | `session.new_split`, `session.new_window`, `session.new_block`, `session.create`, `session.destroy`, `session.close_*`, `session.move_*`, `session.set_*`, `hosts.put`, `server.config_reload`, `server.stop`, `com.superlogical.fs.*` | Refused. A split or a new tab would create a block on the host, and each Pohunek session is already one block: create the session on Linux with `pohunek session new` and it appears as its own window. |
 
-## Rex host spike
-
-#### Resize, and what two clients do to one PTY
+## Resize, and what two clients do to one PTY
 
 The Rex terminal stream carries the host's `resize` message right after the
 snapshot and another each time the size changes. That second message is what
@@ -332,9 +330,11 @@ size, which it does when its window changes.
 Rex.app sends a key as an event, not as bytes (`block.event` with type `key`,
 and the fields the `key` object of the protocol names: the physical key, the
 modifiers, the text it typed and the code point it types without shift). The
-bridge encodes it the way a terminal would, into the session through the same
-input path `block.method write` uses, so a key types exactly where a byte
-written by a script would land.
+bridge encodes it the way a terminal would, into the session through the client's
+own data stream, so a key types exactly where a byte written by a script would
+land. A key event never takes the `session.input` fallback: the daemon appends a
+carriage return to what it writes, so a typed `r` would submit the line. A client
+without a data stream is told to open one instead.
 
 The encoding is complete for what a keyboard sends: printable text and UTF-8,
 `Ctrl-`<key> including `Ctrl-C`, `Ctrl-D` and `Ctrl-Z`, `Alt` as a leading
@@ -348,6 +348,13 @@ program asks for mouse reporting; otherwise the click is the client's own
 selection. These expectations are not invented: they are the bytes a real Rex
 terminal block in a lab wrote into a PTY for the same events, and the tests pin
 them.
+
+A paste is text somebody else chose, so it is filtered the way a terminal filters
+it: no ESC and no control character other than tab, newline and carriage return,
+which means a pasted `ESC [ 201 ~` cannot end the paste early and turn the rest
+of itself into typed commands. Each stream follows the program's modes in its own
+tracker, because two streams of one block interleave their bytes; the snapshot a
+stream opens with is history and is not replayed into it.
 
 What the bridge does not encode: a released key (a terminal writes nothing), a
 horizontal wheel, and `client.key`, which is the key-binding path a Rex server's

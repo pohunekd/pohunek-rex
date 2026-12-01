@@ -125,13 +125,27 @@ impl TerminalModes {
     }
 }
 
-/// What one byte completed: a keypad mode, or a private mode sequence.
+/// What one byte completed: a keypad mode, a private mode sequence or a reset.
 #[derive(Debug, Clone, Copy, Default)]
 struct Applied {
     keypad: Option<bool>,
     mode: Option<bool>,
+    reset: Option<Reset>,
     numbers: [u16; MAX_PARAMETERS],
     count: u8,
+}
+
+/// A reset a program can ask for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reset {
+    /// `ESC c`, the hard reset: the terminal returns to its power-on state, so
+    /// every mode this tracker follows goes back to its default. A crashed TUI
+    /// that left mouse reporting on would otherwise keep writing mouse reports
+    /// into the shell.
+    Hard,
+    /// `ESC [ ! p`, the soft reset: the modes a program sets for its own drawing
+    /// survive, but the cursor keys and the keypad go back to their defaults.
+    Soft,
 }
 
 /// Where the parser is, and the parameters it has read so far.
@@ -154,6 +168,7 @@ enum State {
     EscapeIntermediate,
     Csi,
     CsiParameters,
+    CsiSoftReset,
 }
 
 impl Parser {
@@ -203,6 +218,14 @@ impl Parser {
                         ..Applied::default()
                     })
                 }
+                // `ESC c` is the hard reset.
+                b'c' => {
+                    self.reset();
+                    Some(Applied {
+                        reset: Some(Reset::Hard),
+                        ..Applied::default()
+                    })
+                }
                 // Any other escape sequence ends at its final byte and holds
                 // no mode of this kind.
                 0x20..=0x2F => {
@@ -233,12 +256,25 @@ impl Parser {
                     self.state = State::CsiParameters;
                     None
                 }
+                // `ESC [ ! p` is the soft reset.
+                b'!' => {
+                    self.state = State::CsiSoftReset;
+                    None
+                }
                 0x40..=0x7E => {
                     self.state = State::Ground;
                     None
                 }
                 _ => None,
             },
+            State::CsiSoftReset => {
+                let applied = (byte == b'p').then_some(Applied {
+                    reset: Some(Reset::Soft),
+                    ..Applied::default()
+                });
+                self.reset();
+                applied
+            }
             State::CsiParameters => match byte {
                 0x1B => {
                     self.state = State::Escape;
@@ -263,6 +299,7 @@ impl Parser {
                             numbers: self.numbers,
                             count: self.count,
                             keypad: None,
+                            reset: None,
                         })
                     } else {
                         None
@@ -288,6 +325,16 @@ impl Parser {
 
 impl TerminalModes {
     fn apply(&mut self, applied: Applied) {
+        if let Some(reset) = applied.reset {
+            match reset {
+                Reset::Hard => *self = Self::default(),
+                Reset::Soft => {
+                    self.cursor_keys = false;
+                    self.keypad = false;
+                }
+            }
+            return;
+        }
         if let Some(keypad) = applied.keypad {
             self.keypad = keypad;
         }
@@ -444,5 +491,36 @@ mod tests {
             MouseTracking::Off,
             "a sequence that never finished applies nothing"
         );
+    }
+
+    /// `ESC c` is the hard reset: the terminal goes back to its power-on state,
+    /// so every mode this tracker follows does too. A crashed TUI that left mouse
+    /// reporting on would otherwise keep writing mouse reports into the shell.
+    #[test]
+    fn the_hard_reset_clears_every_mode() {
+        let mut modes = TerminalModes::new();
+        modes.feed(b"\x1b[?1h\x1b=\x1b[?2004h\x1b[?1003h\x1b[?1006h");
+        assert!(modes.cursor_keys && modes.keypad && modes.bracketed_paste);
+        assert_eq!(modes.mouse, MouseTracking::Any);
+        modes.feed(b"\x1bc");
+        assert_eq!(modes, TerminalModes::new());
+        assert_eq!(modes.mouse, MouseTracking::Off);
+        assert_eq!(modes.mouse_encoding, MouseEncoding::X10);
+    }
+
+    /// `ESC [ ! p` is the soft reset: the modes a program set for its own
+    /// drawing survive, but the cursor keys and the keypad go back.
+    #[test]
+    fn the_soft_reset_clears_the_cursor_keys_and_the_keypad() {
+        let mut modes = TerminalModes::new();
+        modes.feed(b"\x1b[?1h\x1b=\x1b[?2004h\x1b[?1000h");
+        modes.feed(b"\x1b[!p");
+        assert!(!modes.cursor_keys);
+        assert!(!modes.keypad);
+        assert!(
+            modes.bracketed_paste,
+            "a soft reset keeps the program's modes"
+        );
+        assert_eq!(modes.mouse, MouseTracking::Button);
     }
 }

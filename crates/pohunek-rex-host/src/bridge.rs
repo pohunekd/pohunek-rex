@@ -42,6 +42,8 @@ use crate::ghostsnap::Snapshot;
 use crate::help;
 use crate::keys;
 use crate::modes::TerminalModes;
+#[cfg(test)]
+use crate::modes::{MouseEncoding, MouseTracking};
 use crate::stream::SequenceState;
 
 /// The control subprotocol of the Rex host protocol.
@@ -96,7 +98,7 @@ pub struct Inner {
     /// The terminal modes each block's program asked for, followed from the
     /// bytes the bridge forwards. One entry per block: the modes belong to the
     /// PTY, and every stream of the block shows the same program.
-    terminals: Mutex<HashMap<String, TerminalModes>>,
+    terminals: Mutex<HashMap<String, Arc<Mutex<TerminalModes>>>>,
     connections: AtomicU64,
     subscribers: Mutex<Vec<mpsc::Sender<Value>>>,
     /// The revision of the tree, shared by `session.view` and the
@@ -335,24 +337,40 @@ impl Inner {
             .map(|(columns, rows, _)| (*columns, *rows))
     }
 
-    /// Follow the terminal modes in the bytes the terminal will read.
-    fn feed_terminal(&self, block_id: &str, bytes: &[u8]) {
+    /// Follow the terminal modes in the bytes of one stream.
+    fn open_terminal(&self, block_id: &str) -> Arc<Mutex<TerminalModes>> {
+        let modes = Arc::new(Mutex::new(TerminalModes::default()));
         self.terminals
             .lock()
             .expect("terminals")
-            .entry(block_id.to_string())
-            .or_default()
-            .feed(bytes);
+            .insert(block_id.to_string(), Arc::clone(&modes));
+        modes
     }
 
-    /// The terminal modes a block's program asked for.
+    /// Drop the modes of a stream that ended, unless a newer stream of the same
+    /// block has already replaced them.
+    fn release_terminal(&self, block_id: &str, modes: &Arc<Mutex<TerminalModes>>) {
+        let mut terminals = self.terminals.lock().expect("terminals");
+        if terminals
+            .get(block_id)
+            .is_some_and(|current| Arc::ptr_eq(current, modes))
+        {
+            terminals.remove(block_id);
+        }
+    }
+
+    /// The terminal modes the block's current stream has followed.
     fn terminal_modes(&self, block_id: &str) -> TerminalModes {
-        self.terminals
+        let modes = self
+            .terminals
             .lock()
             .expect("terminals")
             .get(block_id)
-            .copied()
-            .unwrap_or_default()
+            .cloned();
+        match modes {
+            Some(modes) => *modes.lock().expect("modes"),
+            None => TerminalModes::default(),
+        }
     }
 
     /// Mint a ticket, dropping the expired ones first so an unused
@@ -823,13 +841,15 @@ fn refusal(method: &str) -> RexError {
             "This host cannot create sessions, windows or blocks. Create the Pohunek session on ".to_string()
                 + "Linux with `pohunek session new`; it shows up here as its own window."
         }
-        // Key, paste and mouse events would have to be turned into terminal
-        // input. The bridge writes only bytes, and it is not a terminal
-        // emulator, so Rex.app typing stays on the Pohunek side.
-        "block.event" | "client.key" | "client.action" | "client.perform"
-        | "client.reply" => {
-            "This bridge cannot turn Rex key, paste or mouse events into terminal input. Type ".to_string()
-                + "into the session with `pohunek attach` on Linux; the same screen shows here."
+        // Typing does not come through here: a Rex terminal block handles its
+        // own keys, and the bridge handles them as `block.event`. These four are
+        // the key-binding and action path a Rex server's Lua scripts own, and the
+        // bridge has no scripts.
+        "client.key" | "client.action" | "client.perform" | "client.reply" => {
+            "This bridge has no key bindings: `client.key` is the path a Rex server's Lua "
+                .to_string()
+                + "scripts own, and this host serves the session without them. Type with "
+                + "`block.event`; everything a keyboard sends is encoded there."
         }
         _ => format!(
             "{method} is refused by the bridge admission policy: this host serves a Pohunek \
@@ -1807,9 +1827,9 @@ async fn data_connection(
     }
 
     // The snapshot first, cut at its FINISH record, then the resize the stream
-    // starts with. Its mode sequences are what the stream opens with, so the
-    // tracker sees them once per open.
-    inner.feed_terminal(&ticket.block_id, &inner.snapshot);
+    // starts with. The snapshot is not fed to the mode tracker: it is history,
+    // and a mode a program turned on months ago would be replayed over the
+    // modes the stream is actually in.
     if sink
         .send(Message::Binary(inner.snapshot.clone().into()))
         .await
@@ -1838,6 +1858,11 @@ async fn data_connection(
     let connection = inner.next_connection();
     let (resize_tx, mut resize_rx) = watch::channel::<Option<Vec<u8>>>(None);
     inner.bind_resize(connection, &ticket.block_id, nonce, resize_tx);
+    // The terminal modes this stream follows. One tracker per stream, not per
+    // block: chunks of two streams interleave, and half a mode sequence from one
+    // must not complete with the other's bytes. The control connection reads the
+    // newest one for the block through `Inner::terminal_modes`.
+    let modes = inner.open_terminal(&ticket.block_id);
     // The parser state of the bytes forwarded so far, so a resize message is
     // only inserted between complete escape sequences and characters.
     let mut vt = SequenceState::new();
@@ -1912,10 +1937,12 @@ async fn data_connection(
                 resize_rx,
                 vt,
                 pending,
+                Arc::clone(&modes),
             )
             .await;
         }
     }
+    inner.release_terminal(&ticket.block_id, &modes);
     inner.release_resize(connection);
 }
 
@@ -1927,7 +1954,11 @@ async fn data_connection(
 /// program that outruns a slow client cannot starve them, and only the hold
 /// timer comes after the reader, so a sequence that is still arriving is never
 /// cut.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the loop needs the session, the ticket, the three sides of the stream \
+              and the three pieces of terminal state it carries"
+)]
 async fn pump_pohunek<R, C, S>(
     inner: &Arc<Inner>,
     block_id: &str,
@@ -1939,6 +1970,7 @@ async fn pump_pohunek<R, C, S>(
     mut resize_rx: watch::Receiver<Option<Vec<u8>>>,
     mut vt: SequenceState,
     mut pending: Option<PendingResize>,
+    modes: Arc<Mutex<TerminalModes>>,
 ) where
     R: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     C: futures_util::Stream<Item = tokio_tungstenite::tungstenite::Result<Message>> + Unpin,
@@ -2012,8 +2044,11 @@ async fn pump_pohunek<R, C, S>(
                         vt.feed(chunk);
                         // The program's own modes change what the next key
                         // event encodes, so they are followed from the same
-                        // bytes the client sees.
-                        inner.feed_terminal(block_id, chunk);
+                        // bytes the client sees. The tracker belongs to this
+                        // stream, not to the block: two streams of one block
+                        // interleave chunks, and half a mode sequence from one
+                        // must not complete with the other's bytes.
+                        modes.lock().expect("modes").feed(chunk);
                         if !flush_resizes(&mut sink, &mut vt, &mut pending, last_chunk, false).await {
                             break;
                         }
@@ -2060,10 +2095,10 @@ fn take_resize(rx: &mut watch::Receiver<Option<Vec<u8>>>, pending: &mut Option<P
 
 /// Take a size that arrived while the loop was busy, if there is one.
 ///
-/// The resize arm of a stream's loop is polled only when the reader had
-/// nothing, so a program that outruns a slow client would otherwise hold a
-/// size back until its output paused. The chunk path calls this before it
-/// flushes, which is where such a size is taken.
+/// The resize arm comes before the reader and is polled first, so this covers the
+/// narrow window between that poll and the reader's body: a size that lands while
+/// a chunk is being sent to a slow client is taken here, so it does not wait for
+/// the next pass of the loop.
 fn take_changed_resize(
     rx: &mut watch::Receiver<Option<Vec<u8>>>,
     pending: &mut Option<PendingResize>,
@@ -2357,7 +2392,7 @@ async fn block_event(inner: &Arc<Inner>, conn: &mut Conn, payload: &Value) -> Re
                 .map_err(|message| RexError::new("bad_request", message))?;
             let modes = inner.terminal_modes(&block_id);
             let bytes = keys::encode(&key, &modes);
-            write_input(inner, conn, &session_id, &block_id, &bytes).await?;
+            write_event_input(inner, conn, &block_id, &bytes).await?;
             Ok(json!({}))
         }
         "paste" => {
@@ -2367,7 +2402,7 @@ async fn block_event(inner: &Arc<Inner>, conn: &mut Conn, payload: &Value) -> Re
                 .ok_or_else(|| RexError::new("bad_request", "a paste event needs its text"))?;
             let modes = inner.terminal_modes(&block_id);
             let bytes = keys::paste(text, &modes);
-            write_input(inner, conn, &session_id, &block_id, &bytes).await?;
+            write_event_input(inner, conn, &block_id, &bytes).await?;
             Ok(json!({}))
         }
         // A mouse or wheel event reaches the program only when it asked for
@@ -2376,14 +2411,14 @@ async fn block_event(inner: &Arc<Inner>, conn: &mut Conn, payload: &Value) -> Re
             let modes = inner.terminal_modes(&block_id);
             let bytes = keys::mouse(&inner_payload, &modes)
                 .map_err(|message| RexError::new("bad_request", message))?;
-            write_input(inner, conn, &session_id, &block_id, &bytes).await?;
+            write_event_input(inner, conn, &block_id, &bytes).await?;
             Ok(json!({}))
         }
         "wheel" => {
             let modes = inner.terminal_modes(&block_id);
             let bytes = keys::wheel(&inner_payload, &modes)
                 .map_err(|message| RexError::new("bad_request", message))?;
-            write_input(inner, conn, &session_id, &block_id, &bytes).await?;
+            write_event_input(inner, conn, &block_id, &bytes).await?;
             Ok(json!({}))
         }
         _ => Err(RexError::new(
@@ -2399,6 +2434,46 @@ async fn block_event(inner: &Arc<Inner>, conn: &mut Conn, payload: &Value) -> Re
 /// which is the same path a byte of `block.method write` takes, so the session
 /// sees one ordered input stream. Without a stream the session's input method
 /// carries them, exactly as `pohunek attach` would.
+/// Write the bytes one input event produced into the client's own data stream.
+///
+/// Input events never take the `session.input` fallback that a raw
+/// `block.method write` may take. `session.input` is not a keystroke: the daemon
+/// appends a carriage return to it, so a typed `r` would submit the line; it can
+/// wrap the text in a bracketed paste, and it refuses control bytes. A client
+/// with no stream bound is told so instead, and can open one with
+/// `data.connect`.
+async fn write_event_input(
+    inner: &Arc<Inner>,
+    conn: &Conn,
+    block_id: &str,
+    bytes: &[u8],
+) -> RexResult<usize> {
+    if bytes.is_empty() {
+        return Ok(0);
+    }
+    let input = inner.input(&conn.client_id, block_id).ok_or_else(|| {
+        RexError::new(
+            "conflict",
+            "typing needs this client's own data stream for the block, and none is open: \
+             open one with data.connect and try again",
+        )
+    })?;
+    input
+        .send(bytes.to_vec())
+        .await
+        .map_err(|_| RexError::new("conflict", "the block's data stream is gone"))?;
+    tracing::debug!(
+        event = "block.input",
+        block_id,
+        bytes = bytes.len(),
+        "input written to the data stream"
+    );
+    Ok(bytes.len())
+}
+
+/// Write bytes the client sent as bytes, which is what `block.method write`
+/// does: the client's own data stream when it has one, and the session's own
+/// input otherwise.
 async fn write_input(
     inner: &Arc<Inner>,
     conn: &Conn,
@@ -3249,12 +3324,15 @@ mod tests {
         assert!(pending.is_none());
     }
 
-    /// A reader that is always ready must not hold a resize back.
+    /// A changed size is taken by the chunk path as well as by the resize arm.
     ///
-    /// The loop polls its reader before the resize arm, so with a program that
-    /// writes faster than a slow client drains the resize arm would never run.
-    /// The chunk path takes a changed size instead, which is what this models:
-    /// the reader never goes quiet, and the size still reaches the client.
+    /// The resize arm comes before the reader, so a size that lands between two
+    /// polls reaches the client through it, and the chunk path takes one that
+    /// lands while a chunk is being sent. Either way a reader that never goes
+    /// quiet cannot hold a size back. This models the chunk path; the arm order
+    /// itself is pinned by
+    /// `a_resize_a_ping_and_a_close_are_handled_while_the_reader_stays_ready`,
+    /// which runs the real loop.
     #[tokio::test]
     async fn an_always_ready_reader_does_not_starve_a_resize() {
         let apc = resize_apc(7, 111, 41);
@@ -3486,6 +3564,7 @@ mod tests {
                 resize_rx,
                 SequenceState::new(),
                 None,
+                Arc::new(Mutex::new(TerminalModes::default())),
             )
             .await;
         });
@@ -3593,8 +3672,13 @@ mod tests {
         assert!(tab.message.contains("cannot create"), "{}", tab.message);
         let key = refusal("client.key");
         assert!(
-            key.message.contains("cannot turn Rex key"),
-            "{}",
+            key.message.contains("no key bindings") && key.message.contains("block.event"),
+            "the refusal has to say that typing goes through block.event: {}",
+            key.message
+        );
+        assert!(
+            !key.message.contains("cannot turn Rex key"),
+            "this bridge does turn key events into input now: {}",
             key.message
         );
         let other = refusal("hosts.put");
@@ -3711,7 +3795,10 @@ mod tests {
         }
 
         // Once the program asks for it, the same click is encoded.
-        inner.feed_terminal(&block_id, b"\x1b[?1000h\x1b[?1006h");
+        // The program turns mouse reporting on in its own output, which the
+        // stream's tracker follows.
+        let modes = inner.open_terminal(&block_id);
+        modes.lock().expect("modes").feed(b"\x1b[?1000h\x1b[?1006h");
         handle_request(
             &inner,
             &mut conn,
@@ -3759,6 +3846,113 @@ mod tests {
         .await
         .expect_err("an event type nobody knows is a bad request");
         assert_eq!(unknown.code, "bad_request");
+    }
+
+    /// Input events need the client's own data stream.
+    ///
+    /// The `session.input` fallback that `block.method write` may take is not a
+    /// keystroke: the daemon appends a carriage return to it, so a typed `r`
+    /// would submit the line, it can wrap the text in a bracketed paste and it
+    /// refuses control bytes. Typing therefore never falls back, and a client
+    /// without a stream is told to open one.
+    #[tokio::test]
+    async fn typing_needs_a_stream_of_its_own() {
+        let inner = test_inner();
+        let session_id = inner.backend.sessions().await.expect("sessions")[0]
+            .id
+            .clone();
+        let block_id = inner
+            .backend
+            .model(&session_id)
+            .await
+            .expect("model")
+            .windows[0]
+            .block_id
+            .clone();
+        let mut conn = test_conn(&session_id);
+        for kind in ["key", "paste"] {
+            let error = handle_request(
+                &inner,
+                &mut conn,
+                "block.event",
+                &json!({
+                    "session_id": session_id,
+                    "block_id": block_id,
+                    "event": {
+                        "type": kind,
+                        "payload": { "key": "key_a", "text": "a", "unshifted_codepoint": 97 },
+                    },
+                }),
+            )
+            .await
+            .expect_err("typing without a stream is refused");
+            assert_eq!(error.code, "conflict", "{}: {}", kind, error.message);
+            assert!(
+                error.message.contains("data.connect"),
+                "the refusal has to say how to get a stream: {}",
+                error.message
+            );
+        }
+
+        // A raw write still may take the session's own input path, which is
+        // the difference between a keystroke and bytes.
+        let written = handle_request(
+            &inner,
+            &mut conn,
+            "block.method",
+            &json!({
+                "session_id": session_id,
+                "block_id": block_id,
+                "method": "write",
+                "args": { "data": "ls\n" },
+            }),
+        )
+        .await
+        .expect("a raw write is served without a stream");
+        assert_eq!(written, json!({ "bytes_written": 3 }));
+    }
+
+    /// A mode tracker belongs to one stream, not to the block.
+    ///
+    /// Chunks of two streams interleave, so half a mode sequence from one would
+    /// complete with the other's bytes; the control connection reads the tracker
+    /// of the stream that is bound now, and a stream that ends drops only its
+    /// own.
+    #[test]
+    fn a_mode_tracker_belongs_to_one_stream() {
+        let inner = test_inner();
+        let first = inner.open_terminal("block:one");
+        first.lock().expect("modes").feed(b"\x1b[?100");
+
+        // A second stream of the same block opens: it starts from the defaults,
+        // whatever the first one was in the middle of.
+        let second = inner.open_terminal("block:one");
+        second.lock().expect("modes").feed(b"0h");
+        assert_eq!(inner.terminal_modes("block:one").mouse, MouseTracking::Off);
+
+        // The rest of the first stream's sequence completes in its own tracker,
+        // which is no longer the one the block reports.
+        first.lock().expect("modes").feed(b"0h");
+        assert_eq!(
+            inner.terminal_modes("block:one").mouse,
+            MouseTracking::Off,
+            "the control path reads the stream that is bound now"
+        );
+
+        // Ending the older stream does not drop the newer stream's tracker, and
+        // ending the newer one leaves nothing behind.
+        inner.release_terminal("block:one", &first);
+        second.lock().expect("modes").feed(b"\x1b[?1006h");
+        assert_eq!(
+            inner.terminal_modes("block:one").mouse_encoding,
+            MouseEncoding::Sgr
+        );
+        inner.release_terminal("block:one", &second);
+        assert_eq!(
+            inner.terminal_modes("block:one").mouse_encoding,
+            MouseEncoding::X10,
+            "a block whose stream ended has the defaults"
+        );
     }
 
     /// The window a client focused is what that client's view reports, and a

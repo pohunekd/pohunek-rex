@@ -249,7 +249,7 @@ fn methods() -> Vec<Value> {
         ),
         method(
             "block.event",
-            "Send an input event to a block. A `focus` event is answered as a no-op. A `key` event is encoded into the bytes a program reads, following the terminal state the program asked for (application cursor keys, keypad, bracketed paste), and a `paste` event is written with the bracketed-paste markers when the program turned them on. `mouse` and `wheel` events reach the program only while it asks for mouse reporting; otherwise the click belongs to the client. The bytes go into the session through the same path a byte of `com.superlogical.terminal.write` takes.",
+            "Send an input event to a block. A `focus` event is answered as a no-op. A `key` event is encoded into the bytes a program reads, following the terminal state the program asked for (application cursor keys, bracketed paste), and a `paste` event is written with the bracketed-paste markers when the program turned them on, with the control characters a terminal removes from a paste taken out so a pasted sequence cannot end the paste. `mouse` and `wheel` events reach the program only while it asks for mouse reporting; otherwise the click belongs to the client. The encoded bytes go into the session through this client's own data stream, which typing needs: a `session.input` write would append a carriage return and submit the line, so a client without a stream is refused with `conflict`.",
             json!({
                 "type": "object",
                 "properties": {
