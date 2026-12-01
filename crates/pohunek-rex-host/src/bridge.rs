@@ -41,9 +41,9 @@ use crate::backend::{fake, Backend, Model, RexError, RexResult, Source, TERMINAL
 use crate::ghostsnap::Snapshot;
 use crate::help;
 use crate::keys;
-use crate::modes::TerminalModes;
 #[cfg(test)]
-use crate::modes::{MouseEncoding, MouseTracking};
+use crate::modes::MouseTracking;
+use crate::modes::TerminalModes;
 use crate::stream::SequenceState;
 
 /// The control subprotocol of the Rex host protocol.
@@ -83,7 +83,9 @@ pub struct Inner {
     /// Data tickets, valid until `issued + TICKET_TTL`.
     tickets: Mutex<HashMap<[u8; 16], Ticket>>,
     /// One input sender per data connection, keyed by the control client that
-    /// minted its ticket. A connection clears only its own entry.
+    /// minted its ticket. A connection clears only its own entry, and the entry
+    /// carries the terminal modes of the same stream, so the bytes one client
+    /// types are encoded for the stream they travel on.
     inputs: Mutex<InputSlots>,
     /// One resize announcer per open data connection, keyed by the connection
     /// number and filtered by block, so a resize reaches every stream that
@@ -95,10 +97,6 @@ pub struct Inner {
     sizes: Mutex<HashMap<String, (u16, u16, u64)>>,
     /// The next stamp for `sizes`.
     size_stamp: AtomicU64,
-    /// The terminal modes each block's program asked for, followed from the
-    /// bytes the bridge forwards. One entry per block: the modes belong to the
-    /// PTY, and every stream of the block shows the same program.
-    terminals: Mutex<HashMap<String, Arc<Mutex<TerminalModes>>>>,
     connections: AtomicU64,
     subscribers: Mutex<Vec<mpsc::Sender<Value>>>,
     /// The revision of the tree, shared by `session.view` and the
@@ -127,10 +125,43 @@ struct Ticket {
     owner: String,
 }
 
-/// The input sender of one open data connection.
+/// The input sender of one open data connection, and the terminal modes that
+/// same stream has followed.
+///
+/// The two travel together because they belong together: a key is encoded for
+/// the program the bytes reach, so the modes and the sender have to be the ones
+/// of one stream and not of two.
 struct InputSlot {
     connection: u64,
     sender: mpsc::Sender<Vec<u8>>,
+    modes: Arc<Mutex<TerminalModes>>,
+}
+
+/// Where one client's input events go: the sender of its own data stream and
+/// the modes that stream has followed.
+struct InputTarget {
+    sender: mpsc::Sender<Vec<u8>>,
+    modes: TerminalModes,
+}
+
+impl InputTarget {
+    /// Write the bytes one input event produced into this stream.
+    async fn write(&self, block_id: &str, bytes: &[u8]) -> RexResult<usize> {
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        self.sender
+            .send(bytes.to_vec())
+            .await
+            .map_err(|_| RexError::new("conflict", "the block's data stream is gone"))?;
+        tracing::debug!(
+            event = "block.input",
+            block_id,
+            bytes = bytes.len(),
+            "input written to the data stream"
+        );
+        Ok(bytes.len())
+    }
 }
 
 /// Which data connection of which control client may type into which block.
@@ -149,10 +180,15 @@ impl InputSlots {
         connection: u64,
         block_id: &str,
         sender: mpsc::Sender<Vec<u8>>,
+        modes: Arc<Mutex<TerminalModes>>,
     ) {
         self.slots.insert(
             (owner.to_string(), block_id.to_string()),
-            InputSlot { connection, sender },
+            InputSlot {
+                connection,
+                sender,
+                modes,
+            },
         );
     }
 
@@ -174,6 +210,17 @@ impl InputSlots {
         self.slots
             .get(&(owner.to_string(), block_id.to_string()))
             .map(|slot| slot.sender.clone())
+    }
+
+    /// The sender and the modes of one client's stream for a block, read from
+    /// one entry so they cannot come from two different streams.
+    fn target(&self, owner: &str, block_id: &str) -> Option<InputTarget> {
+        let slot = self.slots.get(&(owner.to_string(), block_id.to_string()))?;
+        let modes = *slot.modes.lock().expect("modes");
+        Some(InputTarget {
+            sender: slot.sender.clone(),
+            modes,
+        })
     }
 }
 
@@ -231,18 +278,20 @@ impl Inner {
         self.connections.fetch_add(1, Ordering::Relaxed) + 1
     }
 
-    /// Register the input sender of one data connection.
+    /// Register the input sender of one data connection, with the modes that
+    /// stream follows.
     fn bind_input(
         &self,
         owner: &str,
         connection: u64,
         block_id: &str,
         sender: mpsc::Sender<Vec<u8>>,
+        modes: Arc<Mutex<TerminalModes>>,
     ) {
         self.inputs
             .lock()
             .expect("inputs")
-            .bind(owner, connection, block_id, sender);
+            .bind(owner, connection, block_id, sender, modes);
     }
 
     /// Drop the entry of one data connection, and only that entry: a later
@@ -257,6 +306,13 @@ impl Inner {
     /// The sender one control client holds for a block.
     fn input(&self, owner: &str, block_id: &str) -> Option<mpsc::Sender<Vec<u8>>> {
         self.inputs.lock().expect("inputs").get(owner, block_id)
+    }
+
+    /// The stream one control client's input events go to, with the modes that
+    /// stream has followed. One lookup, so the modes and the sender belong to
+    /// the same stream.
+    fn input_target(&self, owner: &str, block_id: &str) -> Option<InputTarget> {
+        self.inputs.lock().expect("inputs").target(owner, block_id)
     }
 
     /// Register where a data connection of one block takes a resize.
@@ -335,42 +391,6 @@ impl Inner {
             .get(block_id)
             .filter(|(_, _, at)| *at > stamp)
             .map(|(columns, rows, _)| (*columns, *rows))
-    }
-
-    /// Follow the terminal modes in the bytes of one stream.
-    fn open_terminal(&self, block_id: &str) -> Arc<Mutex<TerminalModes>> {
-        let modes = Arc::new(Mutex::new(TerminalModes::default()));
-        self.terminals
-            .lock()
-            .expect("terminals")
-            .insert(block_id.to_string(), Arc::clone(&modes));
-        modes
-    }
-
-    /// Drop the modes of a stream that ended, unless a newer stream of the same
-    /// block has already replaced them.
-    fn release_terminal(&self, block_id: &str, modes: &Arc<Mutex<TerminalModes>>) {
-        let mut terminals = self.terminals.lock().expect("terminals");
-        if terminals
-            .get(block_id)
-            .is_some_and(|current| Arc::ptr_eq(current, modes))
-        {
-            terminals.remove(block_id);
-        }
-    }
-
-    /// The terminal modes the block's current stream has followed.
-    fn terminal_modes(&self, block_id: &str) -> TerminalModes {
-        let modes = self
-            .terminals
-            .lock()
-            .expect("terminals")
-            .get(block_id)
-            .cloned();
-        match modes {
-            Some(modes) => *modes.lock().expect("modes"),
-            None => TerminalModes::default(),
-        }
     }
 
     /// Mint a ticket, dropping the expired ones first so an unused
@@ -453,7 +473,6 @@ pub async fn run(options: Options) -> Result<()> {
         resizes: Mutex::new(ResizeSlots::default()),
         sizes: Mutex::new(HashMap::new()),
         size_stamp: AtomicU64::new(0),
-        terminals: Mutex::new(HashMap::new()),
         connections: AtomicU64::new(0),
         subscribers: Mutex::new(Vec::new()),
         revision: Mutex::new(revision),
@@ -1860,9 +1879,11 @@ async fn data_connection(
     inner.bind_resize(connection, &ticket.block_id, nonce, resize_tx);
     // The terminal modes this stream follows. One tracker per stream, not per
     // block: chunks of two streams interleave, and half a mode sequence from one
-    // must not complete with the other's bytes. The control connection reads the
-    // newest one for the block through `Inner::terminal_modes`.
-    let modes = inner.open_terminal(&ticket.block_id);
+    // must not complete with the other's bytes. It is bound into this client's
+    // input entry together with the sender, so a key event is encoded for the
+    // stream its bytes travel on and releasing this stream leaves every other
+    // client's tracker alone.
+    let modes = Arc::new(Mutex::new(TerminalModes::default()));
     // The parser state of the bytes forwarded so far, so a resize message is
     // only inserted between complete escape sequences and characters.
     let mut vt = SequenceState::new();
@@ -1886,6 +1907,7 @@ async fn data_connection(
                 since: Instant::now(),
             });
             if !flush_resizes(&mut sink, &mut vt, &mut pending, Instant::now(), false).await {
+                inner.release_resize(connection);
                 return;
             }
         }
@@ -1942,7 +1964,6 @@ async fn data_connection(
             .await;
         }
     }
-    inner.release_terminal(&ticket.block_id, &modes);
     inner.release_resize(connection);
 }
 
@@ -1978,7 +1999,7 @@ async fn pump_pohunek<R, C, S>(
     <S as futures_util::Sink<Message>>::Error: std::fmt::Display,
 {
     let (input_tx, mut input_rx) = mpsc::channel::<Vec<u8>>(64);
-    inner.bind_input(owner, connection, block_id, input_tx);
+    inner.bind_input(owner, connection, block_id, input_tx, Arc::clone(&modes));
     let mut buffer = vec![0u8; 32 * 1024];
     // When this stream last gave bytes. The hold bound is the time the
     // stream has been *quiet*, not the time the size has been due: a
@@ -2386,13 +2407,15 @@ async fn block_event(inner: &Arc<Inner>, conn: &mut Conn, payload: &Value) -> Re
     match kind {
         "focus" => Ok(json!({})),
         // The input kinds are encoded into the bytes a program reads and go
-        // into the session through the same path a typed byte takes.
+        // into the session through the client's own data stream. The modes and
+        // the sender are read from one entry, so a key is encoded for the very
+        // stream its bytes travel on.
         "key" => {
             let key = keys::KeyEvent::parse(&inner_payload)
                 .map_err(|message| RexError::new("bad_request", message))?;
-            let modes = inner.terminal_modes(&block_id);
-            let bytes = keys::encode(&key, &modes);
-            write_event_input(inner, conn, &block_id, &bytes).await?;
+            let target = input_target(inner, conn, &block_id)?;
+            let bytes = keys::encode(&key, &target.modes);
+            target.write(&block_id, &bytes).await?;
             Ok(json!({}))
         }
         "paste" => {
@@ -2400,25 +2423,25 @@ async fn block_event(inner: &Arc<Inner>, conn: &mut Conn, payload: &Value) -> Re
                 .get("text")
                 .and_then(Value::as_str)
                 .ok_or_else(|| RexError::new("bad_request", "a paste event needs its text"))?;
-            let modes = inner.terminal_modes(&block_id);
-            let bytes = keys::paste(text, &modes);
-            write_event_input(inner, conn, &block_id, &bytes).await?;
+            let target = input_target(inner, conn, &block_id)?;
+            let bytes = keys::paste(text, &target.modes);
+            target.write(&block_id, &bytes).await?;
             Ok(json!({}))
         }
         // A mouse or wheel event reaches the program only when it asked for
         // mouse reporting; otherwise the click belongs to the client.
         "mouse" => {
-            let modes = inner.terminal_modes(&block_id);
-            let bytes = keys::mouse(&inner_payload, &modes)
+            let target = input_target(inner, conn, &block_id)?;
+            let bytes = keys::mouse(&inner_payload, &target.modes)
                 .map_err(|message| RexError::new("bad_request", message))?;
-            write_event_input(inner, conn, &block_id, &bytes).await?;
+            target.write(&block_id, &bytes).await?;
             Ok(json!({}))
         }
         "wheel" => {
-            let modes = inner.terminal_modes(&block_id);
-            let bytes = keys::wheel(&inner_payload, &modes)
+            let target = input_target(inner, conn, &block_id)?;
+            let bytes = keys::wheel(&inner_payload, &target.modes)
                 .map_err(|message| RexError::new("bad_request", message))?;
-            write_event_input(inner, conn, &block_id, &bytes).await?;
+            target.write(&block_id, &bytes).await?;
             Ok(json!({}))
         }
         _ => Err(RexError::new(
@@ -2428,13 +2451,7 @@ async fn block_event(inner: &Arc<Inner>, conn: &mut Conn, payload: &Value) -> Re
     }
 }
 
-/// Write bytes into a block's terminal, the way a key reaches a program.
-///
-/// The bytes go through the block's own data stream when this client has one,
-/// which is the same path a byte of `block.method write` takes, so the session
-/// sees one ordered input stream. Without a stream the session's input method
-/// carries them, exactly as `pohunek attach` would.
-/// Write the bytes one input event produced into the client's own data stream.
+/// The stream one control client's input events go to.
 ///
 /// Input events never take the `session.input` fallback that a raw
 /// `block.method write` may take. `session.input` is not a keystroke: the daemon
@@ -2442,33 +2459,16 @@ async fn block_event(inner: &Arc<Inner>, conn: &mut Conn, payload: &Value) -> Re
 /// wrap the text in a bracketed paste, and it refuses control bytes. A client
 /// with no stream bound is told so instead, and can open one with
 /// `data.connect`.
-async fn write_event_input(
-    inner: &Arc<Inner>,
-    conn: &Conn,
-    block_id: &str,
-    bytes: &[u8],
-) -> RexResult<usize> {
-    if bytes.is_empty() {
-        return Ok(0);
-    }
-    let input = inner.input(&conn.client_id, block_id).ok_or_else(|| {
-        RexError::new(
-            "conflict",
-            "typing needs this client's own data stream for the block, and none is open: \
-             open one with data.connect and try again",
-        )
-    })?;
-    input
-        .send(bytes.to_vec())
-        .await
-        .map_err(|_| RexError::new("conflict", "the block's data stream is gone"))?;
-    tracing::debug!(
-        event = "block.input",
-        block_id,
-        bytes = bytes.len(),
-        "input written to the data stream"
-    );
-    Ok(bytes.len())
+fn input_target(inner: &Arc<Inner>, conn: &Conn, block_id: &str) -> RexResult<InputTarget> {
+    inner
+        .input_target(&conn.client_id, block_id)
+        .ok_or_else(|| {
+            RexError::new(
+                "conflict",
+                "typing needs this client's own data stream for the block, and none is open: \
+                 open one with data.connect and try again",
+            )
+        })
 }
 
 /// Write bytes the client sent as bytes, which is what `block.method write`
@@ -2932,6 +2932,11 @@ mod tests {
         }
     }
 
+    /// A tracker of its own, for a test that only needs a slot to bind one.
+    fn tracker() -> Arc<Mutex<TerminalModes>> {
+        Arc::new(Mutex::new(TerminalModes::default()))
+    }
+
     /// A client with two data connections on one block keeps the newer one when
     /// the older one closes, and loses the newer one when it closes itself.
     #[test]
@@ -2939,8 +2944,8 @@ mod tests {
         let (older, _older_rx) = mpsc::channel::<Vec<u8>>(4);
         let (newer, _newer_rx) = mpsc::channel::<Vec<u8>>(4);
         let mut slots = InputSlots::default();
-        slots.bind("client:a", 1, "block:b", older.clone());
-        slots.bind("client:a", 2, "block:b", newer.clone());
+        slots.bind("client:a", 1, "block:b", older.clone(), tracker());
+        slots.bind("client:a", 2, "block:b", newer.clone(), tracker());
 
         slots.release("client:a", "block:b", 1);
         assert!(
@@ -2966,8 +2971,8 @@ mod tests {
         let (first, mut first_rx) = mpsc::channel::<Vec<u8>>(4);
         let (second, mut second_rx) = mpsc::channel::<Vec<u8>>(4);
         let mut slots = InputSlots::default();
-        slots.bind("client:a", 1, "block:one", first);
-        slots.bind("client:a", 2, "block:two", second);
+        slots.bind("client:a", 1, "block:one", first, tracker());
+        slots.bind("client:a", 2, "block:two", second, tracker());
 
         slots
             .get("client:a", "block:one")
@@ -3000,7 +3005,6 @@ mod tests {
             resizes: Mutex::new(ResizeSlots::default()),
             sizes: Mutex::new(HashMap::new()),
             size_stamp: AtomicU64::new(0),
-            terminals: Mutex::new(HashMap::new()),
             connections: AtomicU64::new(0),
             subscribers: Mutex::new(Vec::new()),
             revision: Mutex::new(0),
@@ -3718,9 +3722,11 @@ mod tests {
                 "event": { "type": kind, "payload": payload },
             })
         };
-        // The bytes a data stream would carry for this client.
+        // The bytes a data stream would carry for this client, and the modes
+        // that stream follows.
         let (input, mut input_rx) = mpsc::channel::<Vec<u8>>(8);
-        inner.bind_input(&conn.client_id, 1, &block_id, input);
+        let modes = Arc::new(Mutex::new(TerminalModes::default()));
+        inner.bind_input(&conn.client_id, 1, &block_id, input, Arc::clone(&modes));
 
         let focused = handle_request(
             &inner,
@@ -3797,7 +3803,6 @@ mod tests {
         // Once the program asks for it, the same click is encoded.
         // The program turns mouse reporting on in its own output, which the
         // stream's tracker follows.
-        let modes = inner.open_terminal(&block_id);
         modes.lock().expect("modes").feed(b"\x1b[?1000h\x1b[?1006h");
         handle_request(
             &inner,
@@ -3912,46 +3917,126 @@ mod tests {
         assert_eq!(written, json!({ "bytes_written": 3 }));
     }
 
-    /// A mode tracker belongs to one stream, not to the block.
+    /// Another client's stream ending leaves this client's modes alone.
     ///
-    /// Chunks of two streams interleave, so half a mode sequence from one would
-    /// complete with the other's bytes; the control connection reads the tracker
-    /// of the stream that is bound now, and a stream that ends drops only its
-    /// own.
-    #[test]
-    fn a_mode_tracker_belongs_to_one_stream() {
+    /// The tracker is bound into the client's own input entry, together with the
+    /// sender of its stream, so the modes a key is encoded for are always the
+    /// modes of the stream the bytes travel on. A client that opened a stream on
+    /// the same block and left cannot take the other client's modes with it.
+    #[tokio::test]
+    async fn a_stream_that_ends_leaves_the_other_client_typing() {
         let inner = test_inner();
-        let first = inner.open_terminal("block:one");
-        first.lock().expect("modes").feed(b"\x1b[?100");
+        let block = "block:one";
 
-        // A second stream of the same block opens: it starts from the defaults,
-        // whatever the first one was in the middle of.
-        let second = inner.open_terminal("block:one");
-        second.lock().expect("modes").feed(b"0h");
-        assert_eq!(inner.terminal_modes("block:one").mouse, MouseTracking::Off);
+        // Client A watches a block and types into it, with a program that turned
+        // bracketed paste on.
+        let (sender_a, mut typed_a) = mpsc::channel::<Vec<u8>>(8);
+        let modes_a = Arc::new(Mutex::new(TerminalModes::default()));
+        inner.bind_input("client-a", 1, block, sender_a, Arc::clone(&modes_a));
+        modes_a.lock().expect("modes").feed(b"\x1b[?2004h");
 
-        // The rest of the first stream's sequence completes in its own tracker,
-        // which is no longer the one the block reports.
-        first.lock().expect("modes").feed(b"0h");
+        // Client B opens its own stream on the same block and turns on mouse
+        // reporting; its tracker starts at the defaults whatever A is in the
+        // middle of.
+        let (sender_b, _typed_b) = mpsc::channel::<Vec<u8>>(8);
+        let modes_b = Arc::new(Mutex::new(TerminalModes::default()));
+        inner.bind_input("client-b", 2, block, sender_b, Arc::clone(&modes_b));
+        modes_b.lock().expect("modes").feed(b"\x1b[?1000h");
+
+        // B leaves first. A's stream is still open, and its modes are still its
+        // own: the paste it types now is bracketed, and the click it sends is
+        // still its own selection because its program never asked for mouse
+        // reporting.
+        inner.release_input("client-b", block, 2);
+        let target = inner
+            .input_target("client-a", block)
+            .expect("A still has its stream");
+        assert!(
+            target.modes.bracketed_paste,
+            "A's stream kept the mode its program asked for"
+        );
         assert_eq!(
-            inner.terminal_modes("block:one").mouse,
+            target.modes.mouse,
             MouseTracking::Off,
-            "the control path reads the stream that is bound now"
+            "B's mouse mode is not A's"
+        );
+        assert_eq!(
+            keys::paste("one\ntwo", &target.modes),
+            b"\x1b[200~one\ntwo\x1b[201~".to_vec(),
+            "the paste goes out bracketed, as this stream's program asked"
+        );
+        target
+            .write(block, b"x")
+            .await
+            .expect("A's stream is there");
+        assert_eq!(
+            typed_a.try_recv().expect("A received the byte"),
+            b"x".to_vec()
         );
 
-        // Ending the older stream does not drop the newer stream's tracker, and
-        // ending the newer one leaves nothing behind.
-        inner.release_terminal("block:one", &first);
-        second.lock().expect("modes").feed(b"\x1b[?1006h");
-        assert_eq!(
-            inner.terminal_modes("block:one").mouse_encoding,
-            MouseEncoding::Sgr
+        // A client that reopens on the same block replaces its own entry, and
+        // the older connection's release does not take the newer one's place:
+        // the modes follow the stream the input goes to.
+        let (sender_a2, _typed_a2) = mpsc::channel::<Vec<u8>>(8);
+        let modes_a2 = Arc::new(Mutex::new(TerminalModes::default()));
+        inner.bind_input("client-a", 3, block, sender_a2, Arc::clone(&modes_a2));
+        inner.release_input("client-a", block, 1);
+        let target = inner
+            .input_target("client-a", block)
+            .expect("the newer stream is the one that types");
+        assert!(
+            !target.modes.bracketed_paste,
+            "the new stream starts from the defaults, not from the old stream's modes"
         );
-        inner.release_terminal("block:one", &second);
-        assert_eq!(
-            inner.terminal_modes("block:one").mouse_encoding,
-            MouseEncoding::X10,
-            "a block whose stream ended has the defaults"
+
+        // Ending the stream that is bound leaves nothing to type into.
+        inner.release_input("client-a", block, 3);
+        assert!(inner.input_target("client-a", block).is_none());
+    }
+
+    /// Two streams of one block do not complete each other's mode sequences.
+    ///
+    /// Their chunks interleave, so half a sequence from one would otherwise
+    /// complete with the other's bytes and turn a mode on that neither program
+    /// asked for.
+    #[test]
+    fn two_streams_do_not_complete_each_others_sequences() {
+        let inner = test_inner();
+        let block = "block:one";
+        let (sender_a, _typed_a) = mpsc::channel::<Vec<u8>>(8);
+        let modes_a = tracker();
+        inner.bind_input("client-a", 1, block, sender_a, Arc::clone(&modes_a));
+        let (sender_b, _typed_b) = mpsc::channel::<Vec<u8>>(8);
+        let modes_b = tracker();
+        inner.bind_input("client-b", 2, block, sender_b, Arc::clone(&modes_b));
+
+        modes_a.lock().expect("modes").feed(b"\x1b[?200");
+        modes_b.lock().expect("modes").feed(b"4h");
+        assert!(
+            !inner
+                .input_target("client-a", block)
+                .expect("A's stream")
+                .modes
+                .bracketed_paste,
+            "B's bytes did not finish A's sequence"
+        );
+        assert!(
+            !inner
+                .input_target("client-b", block)
+                .expect("B's stream")
+                .modes
+                .bracketed_paste,
+            "A's half sequence was not a mode of its own"
+        );
+
+        modes_a.lock().expect("modes").feed(b"4h");
+        assert!(
+            inner
+                .input_target("client-a", block)
+                .expect("A's stream")
+                .modes
+                .bracketed_paste,
+            "A's own bytes finish its sequence"
         );
     }
 

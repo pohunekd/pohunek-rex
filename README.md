@@ -353,8 +353,10 @@ A paste is text somebody else chose, so it is filtered the way a terminal filter
 it: no ESC and no control character other than tab, newline and carriage return,
 which means a pasted `ESC [ 201 ~` cannot end the paste early and turn the rest
 of itself into typed commands. Each stream follows the program's modes in its own
-tracker, because two streams of one block interleave their bytes; the snapshot a
-stream opens with is history and is not replayed into it.
+tracker, because two streams of one block interleave their bytes, and a key is
+encoded with the tracker of the stream its bytes travel on: another client's
+stream opening or ending on the same block changes nothing about it. The
+snapshot a stream opens with is history and is not replayed into the tracker.
 
 What the bridge does not encode: a released key (a terminal writes nothing), a
 horizontal wheel, and `client.key`, which is the key-binding path a Rex server's
