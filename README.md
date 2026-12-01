@@ -1,20 +1,227 @@
 # pohunek-rex
 
-Pohunek sessions in [Rex](https://www.superlogical.com/rex/): pick a session in
-the command palette and attach it in a Rex tab, and check that the two are set up
-to talk to each other.
+Pohunek sessions in [Rex](https://www.superlogical.com/rex/).
 
 Pohunek is an agent session daemon: it runs agent sessions in PTYs and gives them
 names, projects, branches and a spawner tree. Rex is a terminal workspace. This
-project joins them, with the logic in Rust and a thin Lua module that the Rex
-server loads.
+repository joins them, so a session that runs on a Linux host appears in Rex as a
+terminal you can list, attach, type into and resize.
 
-`pohunek-rex` calls the `pohunek` CLI with `--json`, so it always matches the
-installed daemon and needs no Pohunek crate. Attach tabs run `pohunek attach`,
-so a tab behaves like any other `pohunek attach`: it repaints the session, takes
-typing and detaches with `Ctrl-]`.
+What works today, and where it runs:
 
-## Requirements
+| Shape | State | What runs where |
+| --- | --- | --- |
+| Rex.app on a Mac, `pohunekd` on a remote Linux host | Supported, and the path below | `pohunek-rex-host`, the host bridge, on the Linux host; Rex.app brought its own Rex server |
+| A Rex server and `pohunekd` on the same Linux host | Supported, through the Lua extension | `pohunek-rex` and `lua/pohunek-rex` inside that Rex server |
+| Rex and Pohunek both local on one Mac | Not supported yet | Nothing in this repository |
+
+The bridge is what makes Rex.app usable against sessions that live somewhere
+else: it serves the Rex host protocol on a Unix socket, so Rex.app reaches it
+through an ordinary Rex ssh host entry, without a Rex plugin and without a Rex
+server on the Pohunek host.
+
+To let a coding agent do the host install, copy the prompt in
+[docs/agent-install.md](docs/agent-install.md). The rest of this file is the
+manual path, and the agent prompt follows the same commands.
+
+## What this README was written against
+
+Every command that builds or installs a version is tied to these pins. Nothing
+here follows "latest".
+
+| Item | Pin | How a reader checks it |
+| --- | --- | --- |
+| This repository's code | commit `dcf6dd1b63c62b36e79ceaf6b73ed1e329fbfcca` (the merge of #26) | `git switch --detach dcf6dd1b63c62b36e79ceaf6b73ed1e329fbfcca` |
+| Dependency tree | `Cargo.lock`, sha256 `e8bcde9e55c7a29df362f8935fbec3a726943fa09398c58cb182dbfa2e58c25a` | `sha256sum Cargo.lock`, and `--locked` on every cargo command |
+| Rust | `1.99.0` | `rust-toolchain.toml`; rustup selects it inside the checkout |
+| Pohunek CLI and daemon | `0.45.0` | `pohunek-client` and `pohunek-protocol` are pinned to tag `v0.45.0`, revision `b7e45fcb84dbb747912201af6ffe863a77b449a3`, in `Cargo.lock`; `doctor`'s `pohunekd` line prints the daemon version and protocol |
+| Rex CLI and server | `0.1.0-preview.25`, API revision `24` | `install` records the revision the lab server reports; `doctor`'s `rex api` line fails unless it is `24` |
+| The host bridge binary | not published; built from the commit above | `cargo build --locked --release -p pohunek-rex-host` |
+
+There is no release download and no image for the bridge. It is `publish = false`,
+so the binary you run is the one you built from the pinned commit. `doctor`'s
+`unit` check compares the unit's binary byte for byte with the build running
+`doctor`, and `fresh` compares the unit's binary with the process systemd
+reports, so a stale copy cannot pass. The GHOSTSNP snapshot is generated on your
+host by a private lab Rex server, not downloaded; the API revision `install`
+records beside it is the value that has to match.
+
+Rex itself is downloaded from Superlogical. Its version is the pin that matters
+here, not a hash: the bridge and the Lua module are written against API revision
+`24`, which is Rex `0.1.0-preview.25`.
+
+The documentation commits after the pinned commit change no code, so the
+commands here and the code they exercise are the same either way.
+
+## The first five minutes: Rex.app on a Mac, Pohunek on a Linux host
+
+This is the supported shape today. You build and run the host bridge on the Linux
+host; Rex.app on the Mac reaches it over ssh. The Lua extension is a second,
+same-host shape described further down.
+
+### What you need on the Linux host
+
+- Linux with systemd and logind. Every accepted connection is admitted before
+  its first byte: the gate reads the peer's logind session and cgroup, so a host
+  without libsystemd, or a container without logind, admits nobody.
+- `pohunekd` `0.45.0` running as the same user, with `XDG_RUNTIME_DIR` set, which
+  is how Pohunek finds its socket. `pohunek session list --json` must answer with
+  a JSON object that has an `ok` value and no `err`.
+- The `rex` CLI `0.1.0-preview.25` on the host. `install` starts a private lab Rex
+  server to generate the snapshot and asks it for its API revision, so without
+  `rex` there is nothing to generate.
+- Rust `1.99.0` and `git`. With rustup, `rust-toolchain.toml` selects the
+  toolchain inside the checkout.
+- An ssh login from a known remote address: the IP the Mac's ssh connection comes
+  from. The gate refuses loopback, the host's own addresses and anything not on
+  the allowlist, and logind must say the login came from `sshd`. A console login,
+  or a shell started from one, is refused by design.
+- The `ssh://` line `install` prints is the one to paste on the Mac. It contains
+  the real uid, for example `ssh://you@host:22/run/user/1000/pohunek-rex/bridge.sock`.
+
+### Step 1: build the bridge from the pinned commit
+
+```sh
+git clone https://github.com/pohunekd/pohunek-rex.git
+cd pohunek-rex
+git switch --detach dcf6dd1b63c62b36e79ceaf6b73ed1e329fbfcca
+cargo build --locked --release -p pohunek-rex-host
+```
+
+`--locked` keeps the dependency tree at the `Cargo.lock` above. Success is
+`target/release/pohunek-rex-host` existing and `--help` printing the four
+subcommands `probe`, `serve`, `install` and `doctor`.
+
+### Step 2: install it
+
+Put the binary where the unit will name it, and run `install` from that exact
+path, because the unit's `ExecStart` is the binary `install` was run from:
+
+```sh
+install -m 0755 target/release/pohunek-rex-host ~/.local/bin/pohunek-rex-host
+~/.local/bin/pohunek-rex-host install \
+    --allow-remote-host 203.0.113.7 \
+    --allow-remote-host 2001:db8::1 \
+    --live-scope-timeout 5
+```
+
+Replace the two addresses with the IP the Mac's ssh login comes from; repeat
+`--allow-remote-host` for more than one. `--rex` defaults to `rex` on `PATH`; pass
+`--rex /absolute/path` when the CLI is elsewhere.
+
+`install` writes the config and the unit under `~/.config/pohunek-rex-host/`, the
+snapshot, its API revision record and the logs under
+`~/.local/state/pohunek-rex-host/`, and the socket stays
+`$XDG_RUNTIME_DIR/pohunek-rex/bridge.sock`. It never enables or starts the unit,
+and it never writes into the systemd directory. A second `install` onto an
+existing config is refused.
+
+Success looks like a block that starts with `Installed:` and names the config,
+snapshot, revision, log dir, socket and unit, then prints the `ssh://` line for
+the Mac. If it fails with `the lab Rex server exited` or `failed to run ... server
+run`, the `rex` CLI is not `0.1.0-preview.25` or is not on `PATH`.
+
+### Step 3: link and enable the unit (owner)
+
+```sh
+systemctl --user link ~/.config/pohunek-rex-host/pohunek-rex-host.service
+systemctl --user daemon-reload
+systemctl --user enable --now pohunek-rex-host.service
+```
+
+`install` writes the unit but does not install it. An agent stops before this
+step and hands these three commands to the owner.
+
+### Step 4: prove it
+
+```sh
+~/.local/bin/pohunek-rex-host doctor --config ~/.config/pohunek-rex-host/config.toml
+```
+
+Success is exit 0, every line starting with `ok`, and the last line
+
+```text
+ok: the deployment is ready
+```
+
+The lines that matter here are `admission` (logind is available and names your
+allowlist), `unit` (the unit names `~/.local/bin/pohunek-rex-host` and that file
+is this build), `service` (the unit is active), `fresh` (the running PID is that
+binary), `pohunekd` (the daemon version and protocol), and `rex api` (the recorded
+revision is `24`).
+
+Run `doctor` after the `link` and `daemon-reload` in Step 3 but before
+`enable --now`, and it is still able to pass: `socket` says `not started yet`,
+`service` says the unit is linked but not enabled, and `fresh` says the unit is
+not running. Those turn into the active lines after `enable --now`. `service`
+does fail until the unit is linked, because systemd does not know the name
+before that.
+
+### Step 5: add the host in Rex.app on the Mac
+
+On the Mac, add the bridge through the CLI the app bundles, then check it:
+
+```sh
+REX="/Users/<you>/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex"
+"$REX" hosts add pohunek ssh://<user>@<host>:<port>/run/user/<uid>/pohunek-rex/bridge.sock
+"$REX" hosts check
+```
+
+Use the exact `ssh://` line `install` printed for the second command. Success is
+`hosts check` listing `pohunek` as `reachable`, and opening it in Rex.app listing
+the Pohunek roots as sessions. Picking one attaches it in a window, and typing
+goes into the session's PTY.
+
+### The files, and the second install
+
+With no `--prefix`, the config and the unit land in
+`$XDG_CONFIG_HOME/pohunek-rex-host/` and the snapshot, API revision record and
+logs in `$XDG_STATE_HOME/pohunek-rex-host/`. `--prefix DIR` puts everything under
+`DIR` instead. The socket is always
+`$XDG_RUNTIME_DIR/pohunek-rex/bridge.sock`, in a directory the bridge holds to
+mode `0700`.
+
+Run `install` from `target/release` and the unit names that path instead; either
+is a deployment, as long as the file at the path stays the build you mean to
+run. `doctor`'s `unit` check fails when it does not. To build a new binary without
+changing the paths, overwrite the installed file and restart; the unit still
+names the same path.
+
+## macOS local: what works and what does not yet
+
+Rex.app itself runs on macOS. The bridge does not:
+
+- Works today: Rex.app on a Mac reaching a Linux host through the bridge, the
+  path above. `pohunek-rex-host` builds and runs on Linux; admission reads logind
+  and the peer's cgroup, and the unit is a systemd user unit.
+- Does not work yet: the bridge on macOS. It needs libsystemd and logind for
+  admission, `/proc` for the `fresh` check, and a systemd user unit; none of those
+  exist on macOS. `install` and `serve` are not expected to run there.
+- Not supported yet: Rex and Pohunek both local on one Mac. The Lua extension
+  below assumes a Rex server and `pohunekd` on the same host; the spike and the
+  tests ran it on Linux, and it has not been tested on macOS. macOS local mode is
+  planned separately and is not in this repository yet.
+
+If you need sessions on a Mac today, run Pohunek on a Linux host and use the
+bridge path above.
+
+## Let an agent install it
+
+[docs/agent-install.md](docs/agent-install.md) is one copy-pasteable prompt for a
+coding agent (Claude Code, Pi, Codex, and so on). It makes the agent check the
+preconditions, build the pinned commit, run `install`, link the unit, prove the
+result with `doctor`, and report. It stops before enabling the unit, which stays
+the owner's step.
+
+## The Lua extension: a Rex server and Pohunek on one host
+
+This is the original shape: the Lua module runs inside a Rex server that shares a
+host with `pohunekd`. `pohunek-rex` calls the `pohunek` CLI with `--json`, so it
+always matches the installed daemon and needs no Pohunek crate. Attach tabs run
+`pohunek attach`, so a tab behaves like any other `pohunek attach`: it repaints
+the session, takes typing and detaches with `Ctrl-]`.
+
+### Requirements
 
 - A Rex server and `pohunekd` on the same host, as the same user, so that Rex
   tabs can reach the Pohunek socket.
@@ -27,10 +234,16 @@ typing and detaches with `Ctrl-]`.
   name. `pohunek-rex doctor` checks that this is the same file as the `pohunek`
   you configure below.
 
-## Install
+### Install
+
+Install the binary and the module from the same pinned checkout, because the
+module file has to be copied from it:
 
 ```sh
-cargo install --git https://github.com/pohunekd/pohunek-rex pohunek-rex
+git clone https://github.com/pohunekd/pohunek-rex.git
+cd pohunek-rex
+git switch --detach dcf6dd1b63c62b36e79ceaf6b73ed1e329fbfcca
+cargo install --locked --path crates/pohunek-rex
 cp -r lua/pohunek-rex ~/.config/rex/
 ```
 
@@ -41,7 +254,7 @@ absolute paths of your machine, and reload the configuration:
 rex config reload
 ```
 
-## Actions and keys
+### Actions and keys
 
 | Action | Title | What it does |
 | --- | --- | --- |
@@ -100,7 +313,7 @@ up, and only a session whose `state` is `running` gets a window of its own.
 Each Rex action has 30 seconds, so every call passes the configured
 `exec_timeout_s` to `rex.exec`, and `setup` refuses a value of 30 or more.
 
-## Resume after a restart
+### Resume after a restart
 
 Attach tabs run `pohunek attach <id>` with no shell in front of it, and `setup`
 installs the rule that lets Rex run that command again:
@@ -129,7 +342,7 @@ rex.set("resume.trust.pohunek_attach", {
 which also covers a tab that started as `pohunek-rex new …` and became
 `pohunek attach`.
 
-## Troubleshooting
+### Troubleshooting
 
 ```sh
 pohunek-rex --pohunek-bin "$(command -v pohunek)" doctor
@@ -153,31 +366,15 @@ on its PATH. If a tab closes at once, `pohunek attach` exited: run it by hand
 with the session id the tab was labelled with. If a tab that was starting a
 session failed, it prints the error and waits for `Enter` before it closes.
 
-## Licence and NOTICE
+## The host bridge
 
-MIT, see `LICENSE`. `NOTICE` lists every file copied from another project, with
-its source and copyright. No file is copied yet.
-
-## Development
-
-```sh
-cargo fmt --check
-cargo build --workspace --locked
-cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --workspace --locked
-```
-
-CI runs the build and the clippy step on `ubuntu-latest`.
-
-## Rex host bridge
-
-`pohunek-rex-host` is the second half of the plan: a bridge that serves Pohunek
-sessions over the Rex **host protocol** on a Unix socket, so Rex.app on another
-machine reaches them through an ordinary Rex ssh host entry, without the Lua
-module. It is not published; build it from the checkout:
+`pohunek-rex-host` serves Pohunek sessions over the Rex **host protocol** on a
+Unix socket, so Rex.app on another machine reaches them through an ordinary Rex
+ssh host entry, without the Lua module. It is not published; build it from the
+checkout:
 
 ```sh
-cargo build --workspace --release
+cargo build --locked --release -p pohunek-rex-host
 target/release/pohunek-rex-host --help
 ```
 
@@ -188,34 +385,6 @@ gate admits any process in an admitted login's scope, not only its session
 leader, so a program a user leaves running from that login (a tmux server, a
 command started from that shell) stays admitted for as long as the login is
 `active`. The gate refuses the scope once the login is torn down.
-
-### Install
-
-`install` generates the GHOSTSNP snapshot with a private lab Rex server, writes
-the config and the user unit, records the lab binary's API revision beside the
-snapshot (`state/snapshot.api-revision.json`), and prints the commands the owner
-runs. It never enables or starts the unit, and nothing Rex produces is written
-into the repository. A second `install` onto an existing config is refused.
-
-The unit's `ExecStart` is the binary `install` was run from, so put the binary
-where it should live and run `install` from that path:
-
-```sh
-install -m 0755 target/release/pohunek-rex-host ~/.local/bin/pohunek-rex-host
-~/.local/bin/pohunek-rex-host install \
-    --allow-remote-host 203.0.113.7 --allow-remote-host 2001:db8::1 \
-    --live-scope-timeout 5
-```
-
-Run `install` from `target/release` and the unit names that path instead; either
-is a deployment, as long as the file at the path stays the build you mean to
-run. `doctor`'s `unit` check fails when it does not.
-
-With no `--prefix`, the config and the unit land in
-`$XDG_CONFIG_HOME/pohunek-rex-host/` and the snapshot and logs in
-`$XDG_STATE_HOME/pohunek-rex-host/`. `--prefix DIR` puts everything under `DIR`
-instead. The socket is always `$XDG_RUNTIME_DIR/pohunek-rex/bridge.sock`, in a
-directory the bridge holds to mode `0700`.
 
 ### Config
 
@@ -247,7 +416,7 @@ systemctl --user enable --now pohunek-rex-host.service
 ### Check it
 
 ```sh
-target/release/pohunek-rex-host doctor --config ~/.config/pohunek-rex-host/config.toml
+~/.local/bin/pohunek-rex-host doctor --config ~/.config/pohunek-rex-host/config.toml
 ```
 
 `doctor` reports each check as an `ok` or `fail` line with a reason: the config,
@@ -304,12 +473,11 @@ not the config, not the snapshot, not the recorded API revision, not the unit.
 ```sh
 cd <the checkout>
 git fetch origin
-git switch main
-git pull --ff-only origin main
+git switch --detach dcf6dd1b63c62b36e79ceaf6b73ed1e329fbfcca
 cargo build --locked --release -p pohunek-rex-host
 install -m 0755 target/release/pohunek-rex-host ~/.local/bin/pohunek-rex-host
 systemctl --user restart pohunek-rex-host.service
-target/release/pohunek-rex-host doctor --config ~/.config/pohunek-rex-host/config.toml
+~/.local/bin/pohunek-rex-host doctor --config ~/.config/pohunek-rex-host/config.toml
 ```
 
 `doctor` has to be all `ok`; `fresh` is the check that says whether the restart
@@ -320,6 +488,10 @@ Pohunek window in Rex.app afterwards: the app opens its own data stream per
 window, and the old stream belonged to the old binary. The bridge never writes
 into the systemd directory, so the unit stays where `install` wrote it and only
 the owner links and enables it.
+
+To move to a newer commit later, replace the `git switch` line with the new pin
+and update the table at the top of this file: the rest of the upgrade is the
+same.
 
 ### Rex.app host entry
 
@@ -407,7 +579,7 @@ made by a client outside the bridge (`pohunek session resize`, or another
 carries no size changes; Rex.app follows it the next time it asks for its own
 size, which it does when its window changes.
 
-#### Typing in a Rex.app terminal
+### Typing in a Rex.app terminal
 
 Rex.app sends a key on the path that gives key bindings the first chance at it:
 `client.key`, with the fields the `key` object of the protocol names (the
@@ -535,3 +707,19 @@ which is what the tests pin.
 Rex host protocol, so a Rex server can list and attach them without the Lua
 module. The deployment above is built on it; what it proved, how to run its
 gates and what is still open is in [docs/spike-d.md](docs/spike-d.md).
+
+## Development
+
+```sh
+cargo fmt --check
+cargo build --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+```
+
+CI runs the build and the clippy step on `ubuntu-latest`.
+
+## Licence and NOTICE
+
+MIT, see `LICENSE`. `NOTICE` lists every file copied from another project, with
+its source and copyright. No file is copied yet.
