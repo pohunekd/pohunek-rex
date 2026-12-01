@@ -46,6 +46,17 @@ pub struct Model {
     pub windows: Vec<Window>,
 }
 
+/// The answer to `com.superlogical.terminal.ports` for a block whose listening
+/// sockets the bridge cannot read.
+///
+/// The schema has `status: "unsupported"` for exactly this case, so an empty
+/// list is an honest answer rather than a claim that nothing is listening. The
+/// `ports_changed` event is never sent, so a client following ports has nothing
+/// to poll for.
+pub fn no_ports() -> Value {
+    serde_json::json!({ "status": "unsupported", "ports": [], "processes": [] })
+}
+
 /// A failure the bridge reports the way the Rex host protocol reports one.
 #[derive(Debug, Clone)]
 pub struct RexError {

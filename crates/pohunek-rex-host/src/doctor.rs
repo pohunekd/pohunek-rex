@@ -217,6 +217,7 @@ mod tests {
             live_scope_timeout_secs: 5,
             pohunek_socket: "auto".to_owned(),
             fake,
+            log_level: crate::config::LOG_LEVEL_INFO.to_owned(),
         }
     }
 

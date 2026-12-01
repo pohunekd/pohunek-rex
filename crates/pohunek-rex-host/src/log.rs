@@ -17,7 +17,10 @@ use anyhow::{Context, Result};
 use tracing_subscriber::fmt::MakeWriter;
 
 /// Install the subscriber that writes JSON lines to `path`.
-pub fn init(path: &Path) -> Result<()> {
+///
+/// `level` is one of [`crate::config::LOG_LEVELS`]; the config validates it
+/// before this runs.
+pub fn init(path: &Path, level: &str) -> Result<()> {
     if let Some(directory) = path.parent().filter(|path| !path.as_os_str().is_empty()) {
         std::fs::create_dir_all(directory)
             .with_context(|| format!("failed to create {}", directory.display()))?;
@@ -32,12 +35,19 @@ pub fn init(path: &Path) -> Result<()> {
     std::fs::set_permissions(path, PermissionsExt::from_mode(0o600))
         .with_context(|| format!("failed to set the mode of {}", path.display()))?;
     let file = Arc::new(Mutex::new(file));
+    let level = match level {
+        "debug" => tracing::Level::DEBUG,
+        "warn" => tracing::Level::WARN,
+        "error" => tracing::Level::ERROR,
+        _ => tracing::Level::INFO,
+    };
     tracing_subscriber::fmt()
         .json()
         .flatten_event(true)
         .with_current_span(false)
         .with_span_list(false)
         .with_ansi(false)
+        .with_max_level(level)
         .with_writer(Lines(file))
         .init();
     Ok(())

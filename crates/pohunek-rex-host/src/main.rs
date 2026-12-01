@@ -22,6 +22,7 @@ mod ids;
 mod install;
 mod log;
 mod probe;
+mod stream;
 
 use anyhow::Result;
 use clap::Parser;
@@ -60,6 +61,7 @@ async fn main() -> Result<()> {
                 exec,
                 allow_remote_hosts,
                 live_scope_timeout: config.live_scope_timeout(),
+                log_level: config.log_level.clone(),
             })
             .await
         }

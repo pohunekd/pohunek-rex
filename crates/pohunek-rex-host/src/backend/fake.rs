@@ -8,7 +8,7 @@ use std::sync::Mutex;
 
 use serde_json::{json, Value};
 
-use super::{Entry, Model, RexError, RexResult, Source, Window, TERMINAL_CREATOR};
+use super::{no_ports, Entry, Model, RexError, RexResult, Source, Window, TERMINAL_CREATOR};
 use crate::ids;
 
 /// The text the data channel sends after the snapshot, and what `format` reads.
@@ -84,6 +84,7 @@ impl Fake {
             "pwd" => Ok(json!({ "pwd": "file:///" })),
             "program_status" => Ok(json!({ "records": [] })),
             "process" => Ok(json!({ "child": Value::Null, "foreground": Value::Null })),
+            "ports" => Ok(no_ports()),
             "set_theme" => Ok(json!({})),
             "size" => {
                 let (columns, rows) = *self.size.lock().expect("fake size");

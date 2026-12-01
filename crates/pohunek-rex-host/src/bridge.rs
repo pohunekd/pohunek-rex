@@ -40,6 +40,7 @@ use crate::backend::pohunek::Pohunek;
 use crate::backend::{fake, Backend, Model, RexError, RexResult, Source, TERMINAL_CREATOR};
 use crate::ghostsnap::Snapshot;
 use crate::help;
+use crate::stream::SequenceState;
 
 /// The control subprotocol of the Rex host protocol.
 const CONTROL_SUBPROTOCOL: &str = "rex.control.v1";
@@ -67,6 +68,8 @@ pub struct Options {
     pub allow_remote_hosts: Vec<IpAddr>,
     /// The bound on the live-session-scope check of one connection.
     pub live_scope_timeout: Duration,
+    /// How much the bridge log records, as `log_level` in the config.
+    pub log_level: String,
 }
 
 /// The state every connection shares.
@@ -78,6 +81,10 @@ pub struct Inner {
     /// One input sender per data connection, keyed by the control client that
     /// minted its ticket. A connection clears only its own entry.
     inputs: Mutex<InputSlots>,
+    /// One resize announcer per open data connection, keyed by the connection
+    /// number and filtered by block, so a resize reaches every stream that
+    /// shows the block.
+    resizes: Mutex<ResizeSlots>,
     connections: AtomicU64,
     subscribers: Mutex<Vec<mpsc::Sender<Value>>>,
     /// The revision of the tree, shared by `session.view` and the
@@ -156,6 +163,52 @@ impl InputSlots {
     }
 }
 
+/// One open data connection that a resize can be announced on.
+struct ResizeSlot {
+    block_id: String,
+    /// The channel nonce of that stream, so the message is recognisable as the
+    /// bridge's and not as something a program printed.
+    nonce: u64,
+    sender: mpsc::Sender<Vec<u8>>,
+}
+
+/// Where a new terminal size goes: every open data connection that shows the
+/// block, each with its own stream nonce.
+///
+/// One Pohunek session can be shown by more than one Rex client, and the PTY is
+/// shared, so all of them follow the size that was just applied instead of only
+/// the client that asked.
+#[derive(Default)]
+struct ResizeSlots {
+    slots: HashMap<u64, ResizeSlot>,
+}
+
+impl ResizeSlots {
+    fn bind(&mut self, connection: u64, block_id: &str, nonce: u64, sender: mpsc::Sender<Vec<u8>>) {
+        self.slots.insert(
+            connection,
+            ResizeSlot {
+                block_id: block_id.to_string(),
+                nonce,
+                sender,
+            },
+        );
+    }
+
+    fn release(&mut self, connection: u64) {
+        self.slots.remove(&connection);
+    }
+
+    /// The streams that show the block, with the bytes to announce to each.
+    fn messages(&self, block_id: &str, columns: u16, rows: u16) -> Vec<(u64, Vec<u8>)> {
+        self.slots
+            .iter()
+            .filter(|(_, slot)| slot.block_id == block_id)
+            .map(|(connection, slot)| (*connection, resize_apc(slot.nonce, columns, rows)))
+            .collect()
+    }
+}
+
 impl Inner {
     fn next_connection(&self) -> u64 {
         self.connections.fetch_add(1, Ordering::Relaxed) + 1
@@ -187,6 +240,59 @@ impl Inner {
     /// The sender one control client holds for a block.
     fn input(&self, owner: &str, block_id: &str) -> Option<mpsc::Sender<Vec<u8>>> {
         self.inputs.lock().expect("inputs").get(owner, block_id)
+    }
+
+    /// Register where a data connection of one block takes a resize.
+    fn bind_resize(
+        &self,
+        connection: u64,
+        block_id: &str,
+        nonce: u64,
+        sender: mpsc::Sender<Vec<u8>>,
+    ) {
+        self.resizes
+            .lock()
+            .expect("resizes")
+            .bind(connection, block_id, nonce, sender);
+    }
+
+    /// Drop the announcer of one data connection.
+    fn release_resize(&self, connection: u64) {
+        self.resizes.lock().expect("resizes").release(connection);
+    }
+
+    /// Announce a terminal size on every data stream that shows the block.
+    ///
+    /// The Rex terminal stream carries one `resize` message right after the
+    /// snapshot and another each time the size changes. Without the second
+    /// kind a client keeps drawing the grid it opened with, which is what made
+    /// Rex.app show a narrow terminal that never followed its window.
+    fn announce_resize(&self, block_id: &str, columns: u16, rows: u16) -> usize {
+        let slots = self.resizes.lock().expect("resizes");
+        let messages = slots.messages(block_id, columns, rows);
+        let mut sent = 0;
+        for (connection, bytes) in messages {
+            match slots
+                .slots
+                .get(&connection)
+                .map(|slot| slot.sender.try_send(bytes))
+            {
+                Some(Ok(())) => sent += 1,
+                // A connection that is behind keeps its old size until it
+                // catches up; the next resize or the client's own request
+                // brings it back in line.
+                Some(Err(_)) => {
+                    tracing::debug!(
+                        event = "block.resize_undelivered",
+                        block_id,
+                        connection,
+                        "the data stream is behind"
+                    );
+                }
+                None => {}
+            }
+        }
+        sent
     }
 
     /// Mint a ticket, dropping the expired ones first so an unused
@@ -235,7 +341,7 @@ impl Inner {
 
 /// Run the bridge.
 pub async fn run(options: Options) -> Result<()> {
-    crate::log::init(&options.log_file)?;
+    crate::log::init(&options.log_file, &options.log_level)?;
 
     let snapshot = load_snapshot(&options.snapshot_file)?;
     let revision_file = options.log_file.with_file_name("revision");
@@ -266,6 +372,7 @@ pub async fn run(options: Options) -> Result<()> {
         snapshot,
         tickets: Mutex::new(HashMap::new()),
         inputs: Mutex::new(InputSlots::default()),
+        resizes: Mutex::new(ResizeSlots::default()),
         connections: AtomicU64::new(0),
         subscribers: Mutex::new(Vec::new()),
         revision: Mutex::new(revision),
@@ -404,14 +511,15 @@ async fn accept_loop(inner: Arc<Inner>, listener: UnixListener) -> Result<()> {
             // connection, control and data alike, and on every path
             // (`/api/help` and `/llms.txt` included). A refused connection is
             // dropped with nothing read from it.
-            let stream = match admit_connection(&inner, stream).await {
-                Ok(stream) => stream,
+            let (stream, peer) = match admit_connection(&inner, stream).await {
+                Ok(admitted) => admitted,
                 Err(()) => return,
             };
             let io = TokioIo::new(stream);
             let service = service_fn(move |request| {
                 let inner = inner.clone();
-                async move { Ok::<_, hyper::Error>(handle(request, inner).await) }
+                let peer = peer.clone();
+                async move { Ok::<_, hyper::Error>(handle(request, inner, Some(peer)).await) }
             });
             if let Err(error) = hyper::server::conn::http1::Builder::new()
                 .serve_connection(io, service)
@@ -451,7 +559,10 @@ async fn run_exec(argv: &[String]) -> Result<()> {
 /// then decide once more. On refusal (or a capture failure) the reason and
 /// the peer pid go into the log and the connection is dropped without reading
 /// anything.
-async fn admit_connection(inner: &Inner, stream: UnixStream) -> Result<UnixStream, ()> {
+async fn admit_connection(
+    inner: &Inner,
+    stream: UnixStream,
+) -> Result<(UnixStream, admission::PeerCtx), ()> {
     let peer = match inner.admission.capture(stream.as_raw_fd()) {
         Ok(peer) => peer,
         Err(refusal) => {
@@ -495,7 +606,7 @@ async fn admit_connection(inner: &Inner, stream: UnixStream) -> Result<UnixStrea
                 peer_uid = peer.uid,
                 "connection admitted"
             );
-            Ok(stream)
+            Ok((stream, peer))
         }
         Err(refusal) => {
             log_refusal(&refusal);
@@ -555,7 +666,6 @@ fn log_refusal(refusal: &Refusal) {
 fn is_refused_method(method: &str) -> bool {
     const REFUSED: &[&str] = &[
         "block.close",
-        "block.event",
         "client.action",
         "client.inspect",
         "client.key",
@@ -576,7 +686,6 @@ fn is_refused_method(method: &str) -> bool {
         "com.superlogical.terminal.input_mode",
         "com.superlogical.terminal.list_dir",
         "com.superlogical.terminal.modes",
-        "com.superlogical.terminal.ports",
         "com.superlogical.terminal.program_resume_records",
         "com.superlogical.terminal.reset",
         "com.superlogical.terminal.upload_begin",
@@ -587,14 +696,12 @@ fn is_refused_method(method: &str) -> bool {
         "server.apple.grant_file_access",
         "server.apple.privacy_status",
         "server.config_reload",
-        "server.status",
         "server.stop",
         "server.tailscale.disable",
         "server.tailscale.enable",
         "server.tailscale.login",
         "server.tailscale.logout",
         "server.tailscale.rename",
-        "server.whoami",
         "session.attach_all",
         "session.close_layer",
         "session.close_window",
@@ -604,13 +711,11 @@ fn is_refused_method(method: &str) -> bool {
         "session.detach_block",
         "session.disown_block",
         "session.float_block",
-        "session.focus_block",
         "session.focus_direction",
         "session.focus_next_pane",
         "session.focus_next_window",
         "session.focus_previous_pane",
         "session.focus_previous_window",
-        "session.focus_window",
         "session.help",
         "session.list_clients",
         "session.lower_layer",
@@ -636,8 +741,48 @@ fn is_refused_method(method: &str) -> bool {
     REFUSED.contains(&method) || method.starts_with("com.superlogical.fs.")
 }
 
+/// The error a refused method answers with.
+///
+/// The Rex client shows this text, so the refusals a person can reach with a
+/// menu item or a keystroke say what the bridge cannot do and what to do
+/// instead, in terms of Pohunek as well as Rex. Nothing here is a payload: the
+/// method name is all that is used.
+fn refusal(method: &str) -> RexError {
+    let message = match method {
+        // A Rex split, tab, window or session creates blocks on the host. Each
+        // Pohunek session is exactly one block here, and creating a Pohunek
+        // session is not something the bridge may do.
+        "session.new_split" => "This host cannot split a window: a Rex split would create a new block ".to_string()
+            + "on this host, where one Pohunek session is already one block. Open another Pohunek "
+            + "session as its own window, or create one on Linux with `pohunek session new`.",
+        "session.new_window" | "session.new_block" | "session.new_layer"
+        | "session.create" => {
+            "This host cannot create sessions, windows or blocks. Create the Pohunek session on ".to_string()
+                + "Linux with `pohunek session new`; it shows up here as its own window."
+        }
+        // Key, paste and mouse events would have to be turned into terminal
+        // input. The bridge writes only bytes, and it is not a terminal
+        // emulator, so Rex.app typing stays on the Pohunek side.
+        "block.event" | "client.key" | "client.action" | "client.perform"
+        | "client.reply" => {
+            "This bridge cannot turn Rex key, paste or mouse events into terminal input. Type ".to_string()
+                + "into the session with `pohunek attach` on Linux; the same screen shows here."
+        }
+        _ => format!(
+            "{method} is refused by the bridge admission policy: this host serves a Pohunek \
+             session as one read-and-type terminal block and nothing that creates, closes or \
+             reconfigures it."
+        ),
+    };
+    RexError::new("refused", message)
+}
+
 /// Serve one HTTP request.
-async fn handle(request: Request<Incoming>, inner: Arc<Inner>) -> Response<Full<Bytes>> {
+async fn handle(
+    request: Request<Incoming>,
+    inner: Arc<Inner>,
+    peer: Option<admission::PeerCtx>,
+) -> Response<Full<Bytes>> {
     let path = request.uri().path().to_string();
     let method = request.method().clone();
     tracing::debug!(event = "http.request", method = %method, path = %path, "request");
@@ -648,8 +793,8 @@ async fn handle(request: Request<Incoming>, inner: Arc<Inner>) -> Response<Full<
             .header("content-type", "text/plain; charset=utf-8")
             .body(Full::new(Bytes::from(help::llms_txt())))
             .expect("static response"),
-        (hyper::Method::GET, "/api/control") => upgrade(request, inner, true),
-        (hyper::Method::GET, "/api/data") => upgrade(request, inner, false),
+        (hyper::Method::GET, "/api/control") => upgrade(request, inner, true, peer),
+        (hyper::Method::GET, "/api/data") => upgrade(request, inner, false, peer),
         _ => {
             tracing::info!(event = "http.not_found", path = %path, "404");
             Response::builder()
@@ -673,6 +818,7 @@ fn upgrade(
     mut request: Request<Incoming>,
     inner: Arc<Inner>,
     control: bool,
+    peer: Option<admission::PeerCtx>,
 ) -> Response<Full<Bytes>> {
     let key = match request
         .headers()
@@ -754,7 +900,7 @@ fn upgrade(
                 .await;
                 tracing::info!(event = "ws.open", subprotocol = %subprotocol, "WebSocket open");
                 if control {
-                    control_connection(ws, inner).await;
+                    control_connection(ws, inner, peer).await;
                 } else {
                     data_connection(ws, inner, subprotocol.clone()).await;
                 }
@@ -771,11 +917,18 @@ struct Conn {
     client_id: String,
     attached: HashSet<String>,
     seq: u64,
+    /// The window this client asked to treat as active with
+    /// `session.focus_window`. The bridge has no window focus of its own to
+    /// change, but the client that asked should see the answer it chose.
+    active_window: Option<String>,
+    /// What admission attested about the peer, for `server.whoami`.
+    peer: Option<admission::PeerCtx>,
 }
 
 async fn control_connection(
     ws: WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>,
     inner: Arc<Inner>,
+    peer: Option<admission::PeerCtx>,
 ) {
     let (mut sink, mut stream) = ws.split();
     let hello = match tokio::time::timeout(Duration::from_secs(5), stream.next()).await {
@@ -833,6 +986,8 @@ async fn control_connection(
         client_id,
         attached: HashSet::new(),
         seq: 0,
+        active_window: None,
+        peer,
     };
 
     loop {
@@ -979,10 +1134,7 @@ async fn handle_request(
     payload: &Value,
 ) -> RexResult<Value> {
     if is_refused_method(method) {
-        return Err(RexError::new(
-            "refused",
-            format!("{method} is refused by the bridge admission policy"),
-        ));
+        return Err(refusal(method));
     }
     match method {
         "help.all" => Ok(help::document()),
@@ -994,7 +1146,21 @@ async fn handle_request(
             "api_revision": API_REVISION,
             "api_min_revision": 0,
         })),
-        "hosts.list" => Ok(json!({ "hosts": [] })),
+        // What an adding client reads before it records a host: the same
+        // object `session.bootstrap` reports, so an admitted peer learns
+        // nothing new. The schema allows no extra field (it sets
+        // `additionalProperties: false`), so the build is reported by
+        // `server.version` instead.
+        "server.status" => {
+            let count = inner.backend.sessions().await?.len();
+            Ok(server_status(inner, count))
+        }
+        // The peer admission admitted: it runs as the bridge's own uid in an
+        // sshd login on an allowlisted host, which is all the bridge knows.
+        "server.whoami" => Ok(whoami(conn)),
+        // The bridge knows no other hosts of its own, so the list is always
+        // empty and the hash names that empty list.
+        "hosts.list" => Ok(json!({ "hosts": [], "hash": EMPTY_HOSTS_HASH })),
         "block_creator.list" => Ok(json!({ "creators": [terminal_creator(inner)] })),
         "client.keymap" => Ok(empty_keymap()),
         "session.list" => Ok(json!({
@@ -1006,13 +1172,49 @@ async fn handle_request(
             let session_id = string_field(payload, "session_id")?;
             let model = inner.backend.model(session_id).await?;
             let revision = inner.next_revision();
-            Ok(view_json(&model, revision))
+            Ok(view_json(&model, revision, conn.active_window.as_deref()))
         }
         "session.list_blocks" => {
             let session_id = string_field(payload, "session_id")?;
             let model = inner.backend.model(session_id).await?;
             Ok(blocks_json(&model, &inner.host_id))
         }
+        // Focus is client-local here: one Pohunek session is one Rex window,
+        // so the bridge has nothing to move. It answers with the session's
+        // revision and remembers the window for this connection's view, which
+        // is exactly what the asking client needs to see.
+        "session.focus_window" => {
+            let session_id = string_field(payload, "session_id")?;
+            let model = inner.backend.model(session_id).await?;
+            let window_id = payload.get("window_id").and_then(Value::as_str);
+            if let Some(window_id) = window_id {
+                if !model.windows.iter().any(|window| window.id == window_id) {
+                    return Err(RexError::new("not_found", format!("no window {window_id}")));
+                }
+            }
+            conn.active_window = window_id.map(str::to_string);
+            Ok(json!({ "revision": current_revision(inner) }))
+        }
+        "session.focus_block" => {
+            let session_id = string_field(payload, "session_id")?;
+            let model = inner.backend.model(session_id).await?;
+            let block_id = payload.get("block_id").and_then(Value::as_str);
+            let window = match block_id {
+                Some(block_id) => Some(
+                    model
+                        .windows
+                        .iter()
+                        .find(|window| window.block_id == block_id)
+                        .ok_or_else(|| {
+                            RexError::new("not_found", format!("no block {block_id}"))
+                        })?,
+                ),
+                None => None,
+            };
+            conn.active_window = window.map(|window| window.id.clone());
+            Ok(json!({ "revision": current_revision(inner) }))
+        }
+        "block.event" => block_event(inner, conn, payload).await,
         "block.method" => {
             let session_id = string_field(payload, "session_id")?.to_string();
             let block_id = string_field(payload, "block_id")?.to_string();
@@ -1072,7 +1274,7 @@ async fn bootstrap(inner: &Arc<Inner>, conn: &mut Conn, payload: &Value) -> RexR
         let model = inner.backend.model(&entry.id).await?;
         conn.attached.insert(entry.id.clone());
         let revision = inner.next_revision();
-        let view = view_json(&model, revision);
+        let view = view_json(&model, revision, conn.active_window.as_deref());
         let item = json!({
             "session": { "session_id": entry.id, "label": entry.label },
             "view": view,
@@ -1105,7 +1307,7 @@ async fn attach(inner: &Arc<Inner>, conn: &mut Conn, payload: &Value) -> RexResu
     let revision = inner.next_revision();
     Ok(json!({
         "client_id": conn.client_id,
-        "view": view_json(&model, revision),
+        "view": view_json(&model, revision, conn.active_window.as_deref()),
     }))
 }
 
@@ -1150,7 +1352,20 @@ async fn block_method(
                 .backend
                 .resize(session_id, block_id, columns, rows)
                 .await?;
-            tracing::info!(event = "block.resize", block_id, columns, rows, "resized");
+            // The Rex terminal stream carries a resize message right after the
+            // snapshot and another each time the size changes. The client that
+            // asked already moved its own grid, but every other stream of the
+            // block (and this one after a reconnect) needs the message too, or
+            // it keeps drawing the size it opened with.
+            let announced = inner.announce_resize(block_id, columns, rows);
+            tracing::info!(
+                event = "block.resize",
+                block_id,
+                columns,
+                rows,
+                announced,
+                "resized"
+            );
             Ok(json!({}))
         }
         other => {
@@ -1173,21 +1388,34 @@ fn require_attach(conn: &Conn, session_id: &str) -> RexResult<()> {
     ))
 }
 
-/// The `columns` and `rows` of a `resize` call, refused when out of range.
+/// The `columns` and `rows` of a `resize` call.
+///
+/// Both are required and must fit a terminal: a size of zero or a value past
+/// `u16` is refused with the numbers in the message instead of being clamped to
+/// a size the client never asked for.
 fn dimensions(args: &Value) -> RexResult<(u16, u16)> {
-    let columns = args.get("columns").and_then(Value::as_u64).unwrap_or(0);
-    let rows = args.get("rows").and_then(Value::as_u64).unwrap_or(0);
-    let columns = u16::try_from(columns)
-        .map_err(|_| RexError::new("bad_request", "columns does not fit a terminal"))?;
-    let rows = u16::try_from(rows)
-        .map_err(|_| RexError::new("bad_request", "rows does not fit a terminal"))?;
-    if columns == 0 || rows == 0 {
-        return Err(RexError::new(
-            "bad_request",
-            format!("the terminal needs nonzero columns and rows, got {columns}x{rows}"),
-        ));
+    fn side(args: &Value, field: &str) -> RexResult<u16> {
+        let value = args.get(field).and_then(Value::as_u64).ok_or_else(|| {
+            RexError::new(
+                "bad_request",
+                format!("the resize needs an integer {field}"),
+            )
+        })?;
+        let side = u16::try_from(value).map_err(|_| {
+            RexError::new(
+                "bad_request",
+                format!("the resize {field} {value} does not fit a terminal"),
+            )
+        })?;
+        if side == 0 {
+            return Err(RexError::new(
+                "bad_request",
+                format!("the resize needs a nonzero {field}"),
+            ));
+        }
+        Ok(side)
     }
-    Ok((columns, rows))
+    Ok((side(args, "columns")?, side(args, "rows")?))
 }
 
 async fn own_block(inner: &Arc<Inner>, conn: &mut Conn, payload: &Value) -> RexResult<Value> {
@@ -1543,6 +1771,16 @@ async fn data_connection(
         "stream open"
     );
 
+    // Every data stream of a block hears about a new size: the PTY is shared,
+    // so a resize one Rex client asks for moves the grid of all of them.
+    let connection = inner.next_connection();
+    let (resize_tx, mut resize_rx) = mpsc::channel::<Vec<u8>>(8);
+    inner.bind_resize(connection, &ticket.block_id, nonce, resize_tx);
+    // The parser state of the bytes forwarded so far, so a resize message is
+    // only inserted between complete escape sequences.
+    let mut vt = SequenceState::new();
+    let mut pending: Vec<Vec<u8>> = Vec::new();
+
     match source {
         Source::Script { text } => {
             let _ = sink
@@ -1550,10 +1788,19 @@ async fn data_connection(
                 .await;
             // Keep the connection open the way a terminal would: read until the
             // client leaves.
-            while let Some(message) = stream.next().await {
-                match message {
-                    Ok(Message::Close(_)) | Err(_) => break,
-                    Ok(_) => {}
+            loop {
+                tokio::select! {
+                    message = stream.next() => match message {
+                        Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                        Some(Ok(_)) => {}
+                    },
+                    resize = resize_rx.recv() => {
+                        let Some(bytes) = resize else { break };
+                        pending.push(bytes);
+                        if !flush_resizes(&mut sink, &vt, &mut pending).await {
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -1562,7 +1809,6 @@ async fn data_connection(
             _control,
         } => {
             let (input_tx, mut input_rx) = mpsc::channel::<Vec<u8>>(64);
-            let connection = inner.next_connection();
             inner.bind_input(&ticket.owner, connection, &ticket.block_id, input_tx);
             let mut buffer = vec![0u8; 32 * 1024];
             loop {
@@ -1574,9 +1820,14 @@ async fn data_connection(
                                 break;
                             }
                             Ok(count) => {
-                                if sink.send(Message::Binary(buffer[..count].to_vec().into())).await.is_err() {
+                                if !flush_resizes(&mut sink, &vt, &mut pending).await {
                                     break;
                                 }
+                                let chunk = &buffer[..count];
+                                if sink.send(Message::Binary(chunk.to_vec().into())).await.is_err() {
+                                    break;
+                                }
+                                vt.feed(chunk);
                             }
                             Err(error) => {
                                 tracing::info!(event = "data.stream_error", block_id = %ticket.block_id, error = %error);
@@ -1592,6 +1843,13 @@ async fn data_connection(
                         }
                         tracing::info!(event = "data.input", block_id = %ticket.block_id, bytes = count, "typed");
                     }
+                    resize = resize_rx.recv() => {
+                        let Some(bytes) = resize else { break };
+                        pending.push(bytes);
+                        if !flush_resizes(&mut sink, &vt, &mut pending).await {
+                            break;
+                        }
+                    }
                     message = stream.next() => {
                         match message {
                             Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
@@ -1604,6 +1862,28 @@ async fn data_connection(
             inner.release_input(&ticket.owner, &ticket.block_id, connection);
         }
     }
+    inner.release_resize(connection);
+}
+
+/// Send the resize messages that are due, when no escape sequence is open.
+///
+/// Returns `false` when the client is gone. A message that has to wait stays
+/// in `pending` and goes out before the next chunk that ends in ground, which
+/// is what keeps the bridge's own escape sequences out of a program's own.
+async fn flush_resizes<S>(sink: &mut S, vt: &SequenceState, pending: &mut Vec<Vec<u8>>) -> bool
+where
+    S: SinkExt<Message> + Unpin,
+    <S as futures_util::Sink<Message>>::Error: std::fmt::Display,
+{
+    if !vt.is_ground() || pending.is_empty() {
+        return true;
+    }
+    for bytes in pending.drain(..) {
+        if sink.send(Message::Binary(bytes.into())).await.is_err() {
+            return false;
+        }
+    }
+    true
 }
 
 async fn reject<S>(sink: &mut S, reason: u8)
@@ -1651,7 +1931,12 @@ fn sessions_json(sessions: &[crate::backend::Entry]) -> Vec<Value> {
 }
 
 /// One session's view.
-fn view_json(model: &Model, revision: u64) -> Value {
+///
+/// `active_window` is the window the asking client focused with
+/// `session.focus_window`. The bridge has one window per Pohunek session, so a
+/// focus the client reports is the client's own view of the same tree; when it
+/// names no window of this session the tree's own active window is reported.
+fn view_json(model: &Model, revision: u64, active_window: Option<&str>) -> Value {
     let windows = model
         .windows
         .iter()
@@ -1675,11 +1960,14 @@ fn view_json(model: &Model, revision: u64) -> Value {
             })
         })
         .collect::<Vec<_>>();
+    let active = active_window
+        .filter(|id| model.windows.iter().any(|window| window.id == *id))
+        .unwrap_or(&model.active_window);
     json!({
         "revision": revision,
         "session_id": model.id,
         "label": model.label,
-        "active_window_id": model.active_window,
+        "active_window_id": active,
         "windows": windows,
     })
 }
@@ -1717,6 +2005,98 @@ fn terminal_creator(inner: &Inner) -> Value {
         "flavors": terminal["flavors"].clone(),
         "api": { "methods": methods, "events": {} },
     })
+}
+
+/// The `hash` of the always-empty host list, as the schema requires.
+///
+/// `hosts.list` must name the version of the list it returns, and the bridge
+/// knows no other Rex hosts, so the list never changes. The value is the
+/// SHA-256 of the empty JSON array, in lowercase hexadecimal, the shape the
+/// schema names for a host list hash.
+const EMPTY_HOSTS_HASH: &str = "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945";
+
+/// The revision the tree is at, without taking the next one: a call that
+/// changed nothing reports the current revision.
+fn current_revision(inner: &Inner) -> u64 {
+    *inner.revision.lock().expect("revision")
+}
+
+/// `server.whoami`: how the bridge identified this client.
+///
+/// Admission has already decided that the peer runs as the bridge's own uid
+/// from an allowlisted sshd login, so the principal is that peer and nothing
+/// else is claimed. The account name is left out: the bridge does not resolve
+/// one.
+fn whoami(conn: &Conn) -> Value {
+    match &conn.peer {
+        Some(peer) => json!({
+            "principal": {
+                "kind": "peer",
+                "transport": "unix",
+                "display": format!("uid {}", peer.uid),
+                "uid": peer.uid,
+                "pid": peer.pid,
+            }
+        }),
+        None => json!({
+            "principal": {
+                "kind": "peer",
+                "transport": "unix",
+                "display": "uid unknown",
+            }
+        }),
+    }
+}
+
+/// `block.event`: input events for a block.
+///
+/// Only `focus` is answered, as a no-op: it is the client telling the block
+/// that the person moved to it or away from it, and the bridge keeps no focus
+/// of its own. Every other kind is key, paste, mouse or wheel input, which the
+/// bridge cannot turn into terminal bytes, so it is refused with the same
+/// message as `client.key` instead of being silently dropped.
+async fn block_event(inner: &Arc<Inner>, conn: &mut Conn, payload: &Value) -> RexResult<Value> {
+    let session_id = string_field(payload, "session_id")?.to_string();
+    let block_id = string_field(payload, "block_id")?.to_string();
+    let event = payload
+        .get("event")
+        .and_then(Value::as_object)
+        .ok_or_else(|| RexError::new("bad_request", "block.event needs an event object"))?;
+    let kind = event
+        .get("type")
+        .and_then(Value::as_str)
+        .ok_or_else(|| RexError::new("bad_request", "the event needs a string type"))?;
+    // The payload can carry typed text, so only its shape is logged, never a
+    // value.
+    let fields = event
+        .get("payload")
+        .and_then(Value::as_object)
+        .map(|payload| {
+            let mut names = payload.keys().cloned().collect::<Vec<String>>();
+            names.sort();
+            names
+        })
+        .unwrap_or_default();
+    tracing::debug!(
+        event = "block.event",
+        session_id,
+        block_id,
+        kind,
+        payload_fields = ?fields,
+        "input event"
+    );
+    require_attach(conn, &session_id)?;
+    inner.backend.ensure_block(&session_id, &block_id).await?;
+    match kind {
+        "focus" => Ok(json!({})),
+        // The kinds a client may send that the bridge cannot turn into
+        // terminal bytes.
+        "key" | "paste" | "mouse" | "wheel" => Err(refusal("block.event")),
+        _ => Err(RexError::new(
+            "bad_request",
+            format!("the bridge does not know the event type {kind}"),
+        )),
+    }
 }
 
 /// The keymap the bridge offers: none.
@@ -1994,6 +2374,7 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::Window;
 
     fn scratch() -> PathBuf {
         let path = std::env::temp_dir().join(format!(
@@ -2047,8 +2428,6 @@ mod tests {
             "session.detach_block",
             "session.float_block",
             "session.zoom_block",
-            "session.focus_block",
-            "session.focus_window",
             "session.resize_layer",
             "session.resize_pane",
             "session.set_label",
@@ -2075,6 +2454,10 @@ mod tests {
         for method in [
             "help.all",
             "server.version",
+            // Served as the object `session.bootstrap` already reports: an
+            // adding client reads the host identity from it.
+            "server.status",
+            "server.whoami",
             "hosts.list",
             "client.keymap",
             "session.list",
@@ -2088,6 +2471,14 @@ mod tests {
             "block_creator.list",
             "data.connect",
             "target.resolve",
+            // Focus is client-local: one Pohunek session is one Rex window, so
+            // there is nothing to move on the host and the bridge answers with
+            // the client's own view.
+            "session.focus_window",
+            "session.focus_block",
+            // `block.event` is answered for `focus` only; the input kinds are
+            // refused inside the handler with the key-input message.
+            "block.event",
             // The served terminal block methods (`handle_request`'s
             // `TERMINAL_CREATOR.` arm): a client following `help.all` must be
             // able to call them.
@@ -2100,6 +2491,9 @@ mod tests {
             "com.superlogical.terminal.size",
             "com.superlogical.terminal.format",
             "com.superlogical.terminal.write",
+            // The schema has `status: "unsupported"` for a server that cannot
+            // list ports, so the bridge answers instead of refusing.
+            "com.superlogical.terminal.ports",
         ] {
             assert!(
                 !is_refused_method(method),
@@ -2176,5 +2570,362 @@ mod tests {
             slots.get("client:a", "block:two").is_some(),
             "releasing one block keeps the other"
         );
+    }
+
+    /// An `Inner` with the fixed fake session: the control dispatch and the
+    /// resize announcement are exercised without a daemon or a socket.
+    fn test_inner() -> Arc<Inner> {
+        Arc::new(Inner {
+            backend: Backend::Fake(fake::Fake::new(fake::SCREEN)),
+            snapshot: Vec::new(),
+            tickets: Mutex::new(HashMap::new()),
+            inputs: Mutex::new(InputSlots::default()),
+            resizes: Mutex::new(ResizeSlots::default()),
+            connections: AtomicU64::new(0),
+            subscribers: Mutex::new(Vec::new()),
+            revision: Mutex::new(0),
+            revision_file: None,
+            host_id: "host:test".to_string(),
+            instance_id: "instance:test".to_string(),
+            started_at: "2026-01-01T00:00:00Z".to_string(),
+            listen: PathBuf::from("/run/user/1000/pohunek-rex/bridge.sock"),
+            admission: Gate::new(Vec::new()).expect("the admission gate"),
+            live_scope_timeout: Duration::from_secs(1),
+        })
+    }
+
+    fn test_conn(session_id: &str) -> Conn {
+        Conn {
+            client_id: "client:test".to_string(),
+            attached: HashSet::from([session_id.to_string()]),
+            seq: 0,
+            active_window: None,
+            peer: None,
+        }
+    }
+
+    /// A resize must reach every open data stream of the block, each with its
+    /// own stream nonce, because that message is what moves a Rex client's
+    /// grid. Without it Rex.app kept drawing the size it opened the stream
+    /// with, which is the "narrow terminal that never changes" report.
+    #[tokio::test]
+    async fn a_resize_is_announced_on_every_data_stream_of_the_block() {
+        let inner = test_inner();
+        let session_id = inner.backend.sessions().await.expect("sessions")[0]
+            .id
+            .clone();
+        let block_id = inner
+            .backend
+            .model(&session_id)
+            .await
+            .expect("model")
+            .windows[0]
+            .block_id
+            .clone();
+        let (first, first_rx) = mpsc::channel::<Vec<u8>>(8);
+        let (second, second_rx) = mpsc::channel::<Vec<u8>>(8);
+        let (elsewhere, mut elsewhere_rx) = mpsc::channel::<Vec<u8>>(8);
+        inner.bind_resize(1, &block_id, 7, first);
+        inner.bind_resize(2, &block_id, 9, second);
+        inner.bind_resize(3, "block:somewhere-else", 11, elsewhere);
+        let mut conn = test_conn(&session_id);
+
+        let response = handle_request(
+            &inner,
+            &mut conn,
+            "block.method",
+            &json!({
+                "session_id": session_id,
+                "block_id": block_id,
+                "method": "resize",
+                "args": { "columns": 111, "rows": 41 },
+            }),
+        )
+        .await
+        .expect("a resize is served");
+        assert_eq!(response, json!({}));
+
+        for (mut rx, nonce) in [(first_rx, 7_u64), (second_rx, 9_u64)] {
+            let bytes = rx.try_recv().expect("the resize is announced");
+            let text = String::from_utf8(bytes).expect("the message is text");
+            assert!(
+                text.starts_with(&format!("\u{1b}_rex1;{nonce};")),
+                "the stream's own nonce names the message: {text:?}"
+            );
+            assert!(text.contains("\"type\":\"resize\""), "{text:?}");
+            assert!(text.contains("\"cols\":111"), "{text:?}");
+            assert!(text.contains("\"rows\":41"), "{text:?}");
+            assert!(
+                text.ends_with("\u{1b}\\"),
+                "the APC is terminated: {text:?}"
+            );
+        }
+        assert!(
+            elsewhere_rx.try_recv().is_err(),
+            "a stream of another block hears nothing"
+        );
+
+        let size = handle_request(
+            &inner,
+            &mut conn,
+            "block.method",
+            &json!({
+                "session_id": session_id,
+                "block_id": block_id,
+                "method": "size",
+                "args": {},
+            }),
+        )
+        .await
+        .expect("size is served");
+        assert_eq!(size["columns"], json!(111));
+        assert_eq!(size["rows"], json!(41));
+    }
+
+    /// The size a client asks for is parsed strictly: a missing, zero or
+    /// oversized side is refused with the number in the message instead of
+    /// being clamped to a size nobody asked for.
+    #[test]
+    fn a_resize_size_is_parsed_and_out_of_range_values_are_refused() {
+        assert_eq!(
+            dimensions(&json!({ "columns": 111, "rows": 41 })).expect("a size"),
+            (111, 41)
+        );
+        assert_eq!(
+            dimensions(&json!({ "columns": 1, "rows": 1 })).expect("the smallest size"),
+            (1, 1)
+        );
+        for args in [
+            json!({ "columns": 0, "rows": 41 }),
+            json!({ "columns": 111, "rows": 0 }),
+            json!({ "rows": 41 }),
+            json!({ "columns": 111 }),
+            json!({ "columns": 70_000, "rows": 41 }),
+            json!({ "columns": 111, "rows": 70_000 }),
+            json!({ "columns": -1, "rows": 41 }),
+            json!({ "columns": "111", "rows": 41 }),
+        ] {
+            let error = dimensions(&args).expect_err("an unusable size is refused");
+            assert_eq!(error.code, "bad_request", "{args:?}");
+        }
+        assert_eq!(
+            dimensions(&json!({ "columns": 70_000, "rows": 1 }))
+                .expect_err("too wide")
+                .message,
+            "the resize columns 70000 does not fit a terminal"
+        );
+    }
+
+    /// The refusals a person can reach from the app say what the bridge cannot
+    /// do and what to do instead, so a failed menu item is not a mystery.
+    #[test]
+    fn refusals_explain_what_the_bridge_cannot_do() {
+        let split = refusal("session.new_split");
+        assert_eq!(split.code, "refused");
+        assert!(split.message.contains("split"), "{}", split.message);
+        assert!(
+            split.message.contains("pohunek session new"),
+            "{}",
+            split.message
+        );
+        let tab = refusal("session.new_window");
+        assert!(tab.message.contains("cannot create"), "{}", tab.message);
+        let key = refusal("client.key");
+        assert!(
+            key.message.contains("cannot turn Rex key"),
+            "{}",
+            key.message
+        );
+        let other = refusal("hosts.put");
+        assert!(other.message.contains("hosts.put"), "{}", other.message);
+        assert!(
+            other
+                .message
+                .contains("refused by the bridge admission policy"),
+            "{}",
+            other.message
+        );
+    }
+
+    /// `block.event` answers focus as a no-op and refuses the input kinds with
+    /// the key-input message; it never writes into the terminal.
+    #[tokio::test]
+    async fn block_events_answer_focus_and_refuse_input() {
+        let inner = test_inner();
+        let session_id = inner.backend.sessions().await.expect("sessions")[0]
+            .id
+            .clone();
+        let block_id = inner
+            .backend
+            .model(&session_id)
+            .await
+            .expect("model")
+            .windows[0]
+            .block_id
+            .clone();
+        let mut conn = test_conn(&session_id);
+        let event = |kind: &str, payload: Value| {
+            json!({
+                "session_id": session_id,
+                "block_id": block_id,
+                "event": { "type": kind, "payload": payload },
+            })
+        };
+        let focused = handle_request(
+            &inner,
+            &mut conn,
+            "block.event",
+            &event("focus", json!({ "action": "in" })),
+        )
+        .await
+        .expect("a focus event is a no-op");
+        assert_eq!(focused, json!({}));
+        for kind in ["key", "paste", "mouse", "wheel"] {
+            let error = handle_request(&inner, &mut conn, "block.event", &event(kind, json!({})))
+                .await
+                .expect_err("an input event is refused");
+            assert_eq!(error.code, "refused", "{kind}");
+            assert!(error.message.contains("terminal input"), "{kind}");
+        }
+        assert!(
+            handle_request(
+                &inner,
+                &mut conn,
+                "block.event",
+                &json!({ "session_id": session_id, "block_id": block_id }),
+            )
+            .await
+            .is_err(),
+            "an event without a type is a bad request"
+        );
+        let unknown = handle_request(
+            &inner,
+            &mut conn,
+            "block.event",
+            &event("teleport", json!({})),
+        )
+        .await
+        .expect_err("an event type nobody knows is a bad request");
+        assert_eq!(unknown.code, "bad_request");
+    }
+
+    /// The window a client focused is what that client's view reports, and a
+    /// window that is not in the session falls back to the tree's own.
+    #[test]
+    fn a_focused_window_is_what_the_view_reports_for_that_client() {
+        let model = Model {
+            id: "session:test".to_string(),
+            label: "test".to_string(),
+            active_window: "window:one".to_string(),
+            windows: vec![
+                Window {
+                    id: "window:one".to_string(),
+                    label: "one".to_string(),
+                    block_id: "block:one".to_string(),
+                    title: "one".to_string(),
+                    layer_id: "layer:one".to_string(),
+                },
+                Window {
+                    id: "window:two".to_string(),
+                    label: "two".to_string(),
+                    block_id: "block:two".to_string(),
+                    title: "two".to_string(),
+                    layer_id: "layer:two".to_string(),
+                },
+            ],
+        };
+        assert_eq!(
+            view_json(&model, 1, None)["active_window_id"],
+            json!("window:one")
+        );
+        assert_eq!(
+            view_json(&model, 1, Some("window:two"))["active_window_id"],
+            json!("window:two")
+        );
+        assert_eq!(
+            view_json(&model, 1, Some("window:gone"))["active_window_id"],
+            json!("window:one"),
+            "a window outside the session falls back to the tree's own"
+        );
+    }
+
+    /// The client-local methods answer from the bridge's own state, and the
+    /// host-facing reads carry what the schemas require.
+    #[tokio::test]
+    async fn the_client_local_methods_answer_without_widening_anything() {
+        let inner = test_inner();
+        let session_id = inner.backend.sessions().await.expect("sessions")[0]
+            .id
+            .clone();
+        let model = inner.backend.model(&session_id).await.expect("model");
+        let window_id = model.windows[0].id.clone();
+        let mut conn = test_conn(&session_id);
+        conn.peer = Some(admission::PeerCtx {
+            pid: 4242,
+            uid: 1000,
+            cgroup_path: None,
+            logind: None,
+        });
+
+        let focused = handle_request(
+            &inner,
+            &mut conn,
+            "session.focus_window",
+            &json!({ "session_id": session_id, "window_id": window_id }),
+        )
+        .await
+        .expect("focus_window is a local answer");
+        assert_eq!(focused["revision"], json!(0), "a no-op keeps the revision");
+        assert_eq!(conn.active_window.as_deref(), Some(window_id.as_str()));
+
+        let status = handle_request(&inner, &mut conn, "server.status", &json!({}))
+            .await
+            .expect("server.status is served");
+        for field in [
+            "pid",
+            "instance_id",
+            "started_at",
+            "exit_empty",
+            "session_count",
+            "config",
+        ] {
+            assert!(status.get(field).is_some(), "server.status needs {field}");
+        }
+        assert_eq!(status["session_count"], json!(1));
+        assert_eq!(
+            status["listeners"][0]["transport"],
+            json!("unix"),
+            "a listener names its endpoint and transport, as the schema requires"
+        );
+
+        let whoami = handle_request(&inner, &mut conn, "server.whoami", &json!({}))
+            .await
+            .expect("server.whoami is served");
+        assert_eq!(whoami["principal"]["kind"], json!("peer"));
+        assert_eq!(whoami["principal"]["uid"], json!(1000));
+        assert_eq!(whoami["principal"]["display"], json!("uid 1000"));
+
+        let hosts = handle_request(&inner, &mut conn, "hosts.list", &json!({}))
+            .await
+            .expect("hosts.list is served");
+        assert_eq!(hosts["hosts"], json!([]));
+        assert_eq!(hosts["hash"], json!(EMPTY_HOSTS_HASH));
+
+        let ports = handle_request(
+            &inner,
+            &mut conn,
+            "block.method",
+            &json!({
+                "session_id": session_id,
+                "block_id": model.windows[0].block_id,
+                "method": "ports",
+                "args": {},
+            }),
+        )
+        .await
+        .expect("ports is served");
+        assert_eq!(ports["status"], json!("unsupported"));
+        assert_eq!(ports["ports"], json!([]));
+        assert_eq!(ports["processes"], json!([]));
     }
 }
