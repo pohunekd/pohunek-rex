@@ -446,11 +446,11 @@ pub async fn run(options: Options) -> Result<()> {
     let revision = read_revision(&revision_file)?;
 
     let backend = if options.fake() {
-        Backend::Fake(fake::Fake::new(fake::SCREEN))
+        Backend::fake(fake::Fake::new(fake::SCREEN))
     } else {
         let socket = Pohunek::socket_from(&options.pohunek_socket)
             .map_err(|error| anyhow::anyhow!(error.message))?;
-        Backend::Pohunek(Pohunek::new(socket))
+        Backend::pohunek(Pohunek::new(socket))
     };
 
     let admission = Gate::new(options.allow_remote_hosts.clone())
@@ -485,6 +485,17 @@ pub async fn run(options: Options) -> Result<()> {
         live_scope_timeout: options.live_scope_timeout,
     });
 
+    // The first read of the session list happens before the socket opens, so
+    // the requests that arrive first find a snapshot and never wait for one.
+    if let Err(error) = inner.backend.refresh().await {
+        tracing::info!(
+            event = "catalogue.cold_read_failed",
+            code = error.code,
+            message = %error.message,
+            "the first read failed; the first request reads the list itself"
+        );
+    }
+
     let listener = bind(&options.listen)?;
     tracing::info!(
         event = "bridge.listen",
@@ -494,7 +505,10 @@ pub async fn run(options: Options) -> Result<()> {
         "bridge listening"
     );
 
-    if let Backend::Pohunek(_) = inner.backend {
+    let refreshing = inner.clone();
+    tokio::spawn(async move { refresh_loop(refreshing).await });
+
+    if inner.backend.is_pohunek() {
         let events = inner.clone();
         tokio::spawn(async move { events_loop(events).await });
     }
@@ -2421,8 +2435,7 @@ async fn client_key(inner: &Arc<Inner>, conn: &mut Conn, payload: &Value) -> Rex
     let key = payload.get("key").cloned().unwrap_or_else(|| json!({}));
     let event =
         keys::KeyEvent::parse(&key).map_err(|message| RexError::new("bad_request", message))?;
-    inner.backend.ensure_block(&session_id, &block_id).await?;
-    let target = input_target(inner, conn, &block_id)?;
+    let target = typing_target(inner, conn, &session_id, &block_id).await?;
     let bytes = keys::encode(&event, &target.modes);
     target.write(&block_id, &bytes).await?;
     Ok(json!({ "handled": false }))
@@ -2504,28 +2517,30 @@ async fn block_event(inner: &Arc<Inner>, conn: &mut Conn, payload: &Value) -> Re
         "input event"
     );
     require_attach(conn, &session_id)?;
-    inner.backend.ensure_block(&session_id, &block_id).await?;
     let inner_payload = event.get("payload").cloned().unwrap_or_else(|| json!({}));
     match kind {
-        "focus" => Ok(json!({})),
+        "focus" => {
+            inner.backend.ensure_block(&session_id, &block_id).await?;
+            Ok(json!({}))
+        }
         // The input kinds are encoded into the bytes a program reads and go
         // into the session through the client's own data stream. The modes and
         // the sender are read from one entry, so a key is encoded for the very
         // stream its bytes travel on.
         "key" => {
+            let target = typing_target(inner, conn, &session_id, &block_id).await?;
             let key = keys::KeyEvent::parse(&inner_payload)
                 .map_err(|message| RexError::new("bad_request", message))?;
-            let target = input_target(inner, conn, &block_id)?;
             let bytes = keys::encode(&key, &target.modes);
             target.write(&block_id, &bytes).await?;
             Ok(json!({}))
         }
         "paste" => {
+            let target = typing_target(inner, conn, &session_id, &block_id).await?;
             let text = inner_payload
                 .get("text")
                 .and_then(Value::as_str)
                 .ok_or_else(|| RexError::new("bad_request", "a paste event needs its text"))?;
-            let target = input_target(inner, conn, &block_id)?;
             let bytes = keys::paste(text, &target.modes);
             target.write(&block_id, &bytes).await?;
             Ok(json!({}))
@@ -2533,14 +2548,14 @@ async fn block_event(inner: &Arc<Inner>, conn: &mut Conn, payload: &Value) -> Re
         // A mouse or wheel event reaches the program only when it asked for
         // mouse reporting; otherwise the click belongs to the client.
         "mouse" => {
-            let target = input_target(inner, conn, &block_id)?;
+            let target = typing_target(inner, conn, &session_id, &block_id).await?;
             let bytes = keys::mouse(&inner_payload, &target.modes)
                 .map_err(|message| RexError::new("bad_request", message))?;
             target.write(&block_id, &bytes).await?;
             Ok(json!({}))
         }
         "wheel" => {
-            let target = input_target(inner, conn, &block_id)?;
+            let target = typing_target(inner, conn, &session_id, &block_id).await?;
             let bytes = keys::wheel(&inner_payload, &target.modes)
                 .map_err(|message| RexError::new("bad_request", message))?;
             target.write(&block_id, &bytes).await?;
@@ -2571,6 +2586,30 @@ fn input_target(inner: &Arc<Inner>, conn: &Conn, block_id: &str) -> RexResult<In
                  open one with data.connect and try again",
             )
         })
+}
+
+/// Where one client's typing goes, and what proves it may type there.
+///
+/// A bound data stream is the proof: `data.connect` checked that the block
+/// belongs to the session before the slot was bound, the slot is keyed by the
+/// client that bound it, and it is dropped when that stream ends. So the hot
+/// path of a keystroke or a mouse move asks nobody and writes into the stream
+/// the client itself opened. Without a slot the block is checked against the
+/// session: a client that never opened a stream is told why, and a block that
+/// is not in the session is refused as it always was.
+async fn typing_target(
+    inner: &Arc<Inner>,
+    conn: &Conn,
+    session_id: &str,
+    block_id: &str,
+) -> RexResult<InputTarget> {
+    match input_target(inner, conn, block_id) {
+        Ok(target) => Ok(target),
+        Err(conflict) => {
+            inner.backend.ensure_block(session_id, block_id).await?;
+            Err(conflict)
+        }
+    }
 }
 
 /// Write bytes the client sent as bytes, which is what `block.method write`
@@ -2704,6 +2743,36 @@ fn load_snapshot(path: &Path) -> Result<Vec<u8>> {
 }
 
 /// Follow Pohunek events and tell the Rex clients when the tree changed (G3).
+/// Keep the catalogue fresh: one read soon after a wake, and one at least as
+/// often as its longest interval.
+///
+/// This is the only place that reads the list on a running bridge, and it is a
+/// task of its own so that no request ever waits for it. The interval bound
+/// inside the catalogue turns a storm of wakes into one read.
+async fn refresh_loop(inner: Arc<Inner>) {
+    loop {
+        inner.backend.wait_for_refresh().await;
+        match inner.backend.refresh().await {
+            Ok(()) => {
+                if let Some(snapshot) = inner.backend.catalogue().current() {
+                    tracing::debug!(
+                        event = "catalogue.refreshed",
+                        sessions = snapshot.sessions().len(),
+                        listed = snapshot.listed(),
+                        "session list read"
+                    );
+                }
+            }
+            Err(error) => tracing::info!(
+                event = "catalogue.refresh_failed",
+                code = error.code,
+                message = %error.message,
+                "kept the snapshot"
+            ),
+        }
+    }
+}
+
 async fn events_loop(inner: Arc<Inner>) {
     loop {
         match subscribe_events(&inner).await {
@@ -2717,9 +2786,8 @@ async fn events_loop(inner: Arc<Inner>) {
 }
 
 async fn subscribe_events(inner: &Arc<Inner>) -> Result<()> {
-    let socket = match &inner.backend {
-        Backend::Pohunek(pohunek) => pohunek.socket().to_path_buf(),
-        Backend::Fake(_) => return Ok(()),
+    let Some(socket) = inner.backend.socket().map(Path::to_path_buf) else {
+        return Ok(());
     };
     let client = pohunek_client::Client::connect_local_with_options(
         socket,
@@ -2756,6 +2824,10 @@ async fn subscribe_events(inner: &Arc<Inner>) -> Result<()> {
             continue;
         }
         let revision = inner.next_revision();
+        // A session event is the reason a snapshot goes stale: read the list
+        // again in the background task, which the wake reaches at once and
+        // which coalesces a storm of events into one read.
+        inner.backend.catalogue().wake();
         let sessions = match inner.backend.sessions().await {
             Ok(sessions) => sessions,
             Err(error) => {
@@ -3101,7 +3173,7 @@ mod tests {
     /// resize announcement are exercised without a daemon or a socket.
     fn test_inner() -> Arc<Inner> {
         Arc::new(Inner {
-            backend: Backend::Fake(fake::Fake::new(fake::SCREEN)),
+            backend: Backend::fake(fake::Fake::new(fake::SCREEN)),
             snapshot: Vec::new(),
             tickets: Mutex::new(HashMap::new()),
             inputs: Mutex::new(InputSlots::default()),
@@ -3939,6 +4011,258 @@ mod tests {
             b"\x1bOA".to_vec(),
             "an arrow key under application cursor keys is the ESC O form"
         );
+    }
+
+    fn a_key_payload(text: &str) -> Value {
+        json!({
+            "key": "key_a",
+            "mods": "",
+            "consumed_mods": "",
+            "text": text,
+            "unshifted_codepoint": 97,
+            "composing": false,
+            "action": "press",
+        })
+    }
+
+    /// A client that holds a data stream to a block types into it without the
+    /// bridge asking the source anything.
+    ///
+    /// `data.connect` checked that the block is in the session before the slot
+    /// was bound, the slot is keyed by the client that bound it, and it is
+    /// dropped when its stream ends, so the bound stream is the proof. The list
+    /// read is what used to happen here, once per keystroke and once per mouse
+    /// move, and it is what made typing wait.
+    #[tokio::test]
+    async fn a_bound_stream_types_without_asking_the_source() {
+        let inner = test_inner();
+        let session_id = inner.backend.sessions().await.expect("sessions")[0]
+            .id
+            .clone();
+        // A block the snapshot does not list at all: only the slot can accept
+        // it, so a served event can only have skipped the source.
+        let block_id = "block:not-in-the-list";
+        let (input, mut input_rx) = mpsc::channel::<Vec<u8>>(8);
+        inner.bind_input(
+            "client:test",
+            1,
+            block_id,
+            input,
+            Arc::new(Mutex::new(TerminalModes::default())),
+        );
+        let fake = inner.backend.fake_source().expect("the fake source");
+        fake.clear_calls();
+
+        let mut conn = test_conn(&session_id);
+        let answer = handle_request(
+            &inner,
+            &mut conn,
+            "block.event",
+            &json!({
+                "session_id": session_id,
+                "block_id": block_id,
+                "event": { "type": "key", "payload": a_key_payload("a") },
+            }),
+        )
+        .await;
+        assert!(
+            answer.is_ok(),
+            "the bound stream is the proof: {:?}",
+            answer.err().map(|error| error.code)
+        );
+        assert_eq!(
+            input_rx.recv().await.expect("the key reached the stream"),
+            b"a".to_vec()
+        );
+        assert_eq!(
+            fake.calls("fetch"),
+            0,
+            "a keystroke never reads the session list"
+        );
+    }
+
+    /// The proof belongs to the client that bound the stream, and to nobody
+    /// else: another connection that names the same block is refused.
+    #[tokio::test]
+    async fn a_bound_stream_proves_ownership_only_for_the_client_that_bound_it() {
+        let inner = test_inner();
+        let session_id = inner.backend.sessions().await.expect("sessions")[0]
+            .id
+            .clone();
+        let block_id = "block:not-in-the-list";
+        let (input, mut input_rx) = mpsc::channel::<Vec<u8>>(8);
+        inner.bind_input(
+            "client:test",
+            1,
+            block_id,
+            input,
+            Arc::new(Mutex::new(TerminalModes::default())),
+        );
+
+        let mut other = test_conn(&session_id);
+        other.client_id = "client:other".to_string();
+        let refused = handle_request(
+            &inner,
+            &mut other,
+            "block.event",
+            &json!({
+                "session_id": session_id,
+                "block_id": block_id,
+                "event": { "type": "key", "payload": a_key_payload("a") },
+            }),
+        )
+        .await
+        .expect_err("another client's bound stream is not this one's proof");
+        assert_eq!(refused.code, "not_found");
+        assert!(
+            input_rx.try_recv().is_err(),
+            "nothing of another client's typing reaches a stream it did not open"
+        );
+    }
+
+    /// Once the stream ends, the proof is gone and the source is asked again.
+    #[tokio::test]
+    async fn a_key_after_its_stream_ended_asks_the_source_again() {
+        let inner = test_inner();
+        let session_id = inner.backend.sessions().await.expect("sessions")[0]
+            .id
+            .clone();
+        let block_id = "block:not-in-the-list";
+        let (input, mut input_rx) = mpsc::channel::<Vec<u8>>(8);
+        inner.bind_input(
+            "client:test",
+            1,
+            block_id,
+            input,
+            Arc::new(Mutex::new(TerminalModes::default())),
+        );
+        inner.release_input("client:test", block_id, 1);
+        let fake = inner.backend.fake_source().expect("the fake source");
+        fake.clear_calls();
+
+        let mut conn = test_conn(&session_id);
+        let refused = handle_request(
+            &inner,
+            &mut conn,
+            "block.event",
+            &json!({
+                "session_id": session_id,
+                "block_id": block_id,
+                "event": { "type": "key", "payload": a_key_payload("a") },
+            }),
+        )
+        .await
+        .expect_err("a block the source does not list is not typed into");
+        assert_eq!(
+            refused.code, "not_found",
+            "the source decides again once the stream is gone"
+        );
+        assert_eq!(
+            fake.calls("fetch"),
+            0,
+            "a refusal never reads the session list on the request lane either"
+        );
+        assert!(input_rx.try_recv().is_err());
+    }
+
+    /// The five status methods a client polls for a window's header are
+    /// answered without reading the session list, which they used to do one and
+    /// two times each.
+    #[tokio::test]
+    async fn a_status_poll_does_not_read_the_session_list() {
+        let inner = test_inner();
+        let session_id = inner.backend.sessions().await.expect("sessions")[0]
+            .id
+            .clone();
+        let block_id = inner
+            .backend
+            .model(&session_id)
+            .await
+            .expect("model")
+            .windows[0]
+            .block_id
+            .clone();
+        let fake = inner.backend.fake_source().expect("the fake source");
+        fake.clear_calls();
+        let mut conn = test_conn(&session_id);
+
+        for method in ["process", "ports", "title", "pwd", "program_status"] {
+            handle_request(
+                &inner,
+                &mut conn,
+                "block.method",
+                &json!({
+                    "session_id": session_id,
+                    "block_id": block_id,
+                    "method": method,
+                    "args": {},
+                }),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{method} is served: {}", error.message));
+        }
+        assert_eq!(
+            fake.calls("fetch"),
+            0,
+            "a status poll answers from what the bridge already holds"
+        );
+    }
+
+    /// A read never waits for a refresh: with a source that answers in a
+    /// minute, every request that reads the tree still answers at once.
+    #[tokio::test]
+    async fn a_request_never_waits_for_a_refresh() {
+        let inner = test_inner();
+        let session_id = inner.backend.sessions().await.expect("sessions")[0]
+            .id
+            .clone();
+        let block_id = inner
+            .backend
+            .model(&session_id)
+            .await
+            .expect("model")
+            .windows[0]
+            .block_id
+            .clone();
+        let fake = inner.backend.fake_source().expect("the fake source");
+        fake.set_delay(Duration::from_secs(60));
+
+        let mut conn = test_conn(&session_id);
+        let view = tokio::time::timeout(
+            Duration::from_secs(1),
+            handle_request(
+                &inner,
+                &mut conn,
+                "session.view",
+                &json!({ "session_id": session_id }),
+            ),
+        )
+        .await
+        .expect("a view does not wait for a read")
+        .expect("the view is served");
+        assert_eq!(
+            view.get("session_id").and_then(Value::as_str),
+            Some(session_id.as_str()),
+            "the view names the session"
+        );
+
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            handle_request(
+                &inner,
+                &mut conn,
+                "block.method",
+                &json!({
+                    "session_id": session_id,
+                    "block_id": block_id,
+                    "method": "process",
+                    "args": {},
+                }),
+            ),
+        )
+        .await
+        .expect("a block method does not wait for a read")
+        .expect("the method is served");
     }
 
     /// A key types the same bytes whether it comes on the binding path or as a

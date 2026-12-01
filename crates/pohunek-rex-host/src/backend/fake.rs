@@ -4,11 +4,13 @@
 //! the data channel replays, so `format` never disagrees with what a client
 //! that opens the data channel receives.
 
+use std::collections::HashMap;
 use std::sync::Mutex;
 
 use serde_json::{json, Value};
 
 use super::{no_ports, Entry, Model, RexError, RexResult, Source, Window, TERMINAL_CREATOR};
+use crate::catalogue::{BlockRef, Fetched};
 use crate::ids;
 
 /// The text the data channel sends after the snapshot, and what `format` reads.
@@ -27,6 +29,14 @@ pub struct Fake {
     layer_id: String,
     size: Mutex<(u16, u16)>,
     screen: String,
+    /// How many times the bridge read or checked something, so a test can see
+    /// that a request did not ask the source at all.
+    #[cfg(test)]
+    calls: Mutex<HashMap<&'static str, usize>>,
+    /// How long one read or check takes, so a test can see which calls the
+    /// request lane still makes.
+    #[cfg(test)]
+    delay: Mutex<Option<std::time::Duration>>,
 }
 
 impl Fake {
@@ -39,7 +49,56 @@ impl Fake {
             layer_id: format!("layer:{}", ids::layer_uuid(seed)),
             size: Mutex::new(DEFAULT_SIZE),
             screen: screen.into(),
+            #[cfg(test)]
+            calls: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            delay: Mutex::new(None),
         }
+    }
+
+    /// Count one call of the named kind, so a test can see what the bridge
+    /// asked the source for.
+    #[cfg(test)]
+    fn note(&self, name: &'static str) {
+        *self
+            .calls
+            .lock()
+            .expect("fake calls")
+            .entry(name)
+            .or_insert(0) += 1;
+    }
+
+    /// How long one read takes, so a test can see which calls the request lane
+    /// still makes.
+    #[cfg(test)]
+    async fn slow_down(&self) {
+        let delay = *self.delay.lock().expect("fake delay");
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
+    }
+
+    /// How many calls of the named kind the bridge made.
+    #[cfg(test)]
+    pub fn calls(&self, name: &'static str) -> usize {
+        *self
+            .calls
+            .lock()
+            .expect("fake calls")
+            .get(name)
+            .unwrap_or(&0)
+    }
+
+    /// Make every read and check of the fake take this long.
+    #[cfg(test)]
+    pub fn set_delay(&self, delay: std::time::Duration) {
+        *self.delay.lock().expect("fake delay") = Some(delay);
+    }
+
+    /// Forget the calls counted so far.
+    #[cfg(test)]
+    pub fn clear_calls(&self) {
+        self.calls.lock().expect("fake calls").clear();
     }
 
     pub fn sessions(&self) -> Vec<Entry> {
@@ -55,9 +114,32 @@ impl Fake {
         Vec::new()
     }
 
-    pub fn model(&self, session_id: &str) -> RexResult<Model> {
-        self.check_session(session_id)?;
-        Ok(Model {
+    /// The one read the catalogue stores: the session, its window, its block.
+    pub async fn fetch(&self) -> RexResult<Fetched> {
+        #[cfg(test)]
+        {
+            self.note("fetch");
+            self.slow_down().await;
+        }
+        Ok(Fetched {
+            sessions: self.sessions(),
+            models: vec![self.model()],
+            blocks: HashMap::from([(
+                self.block_id.clone(),
+                BlockRef {
+                    pohunek_id: self.block_id.clone(),
+                    session_id: self.session_id.clone(),
+                    size: Some(*self.size.lock().expect("fake size")),
+                },
+            )]),
+            listed: 1,
+        })
+    }
+
+    /// The fake session, without checking the id: the catalogue already holds
+    /// exactly this one.
+    fn model(&self) -> Model {
+        Model {
             id: self.session_id.clone(),
             label: LABEL.to_string(),
             active_window: self.window_id.clone(),
@@ -68,17 +150,13 @@ impl Fake {
                 title: LABEL.to_string(),
                 layer_id: self.layer_id.clone(),
             }],
-        })
+        }
     }
 
-    pub fn block_method(
-        &self,
-        session_id: &str,
-        block_id: &str,
-        method: &str,
-        args: &Value,
-    ) -> RexResult<Value> {
-        self.check_block(session_id, block_id)?;
+    pub fn block_method(&self, block_id: &str, method: &str, args: &Value) -> RexResult<Value> {
+        #[cfg(test)]
+        self.note("block_method");
+        let block_id = block_id.to_string();
         match method {
             "title" => Ok(json!({ "title": LABEL })),
             "pwd" => Ok(json!({ "pwd": "file:///" })),
@@ -103,28 +181,15 @@ impl Fake {
                 Ok(json!({ "bytes_written": data.len() }))
             }
             other => Err(RexError::method_not_found(&format!(
-                "{TERMINAL_CREATOR}.{other}"
+                "{TERMINAL_CREATOR}.{other} ({block_id})"
             ))),
         }
     }
 
-    pub fn own_block(&self, session_id: &str, block_id: &str, mode: &str) -> RexResult<Value> {
-        self.check_block(session_id, block_id)?;
-        if mode != "request" && mode != "take" && mode != "release" {
-            return Err(RexError::new(
-                "bad_request",
-                format!("unknown own_block mode {mode}"),
-            ));
-        }
-        Ok(json!({ "blocks": [{ "block_id": self.block_id }] }))
-    }
-
-    pub fn open_data(
-        &self,
-        session_id: &str,
-        block_id: &str,
-    ) -> RexResult<(Source, Option<(u16, u16)>)> {
-        self.check_block(session_id, block_id)?;
+    pub fn open_data(&self, block_id: &str) -> RexResult<(Source, Option<(u16, u16)>)> {
+        #[cfg(test)]
+        self.note("open_data");
+        let _ = block_id;
         Ok((
             Source::Script {
                 text: self.screen.clone(),
@@ -133,41 +198,18 @@ impl Fake {
         ))
     }
 
-    pub fn ensure_block(&self, session_id: &str, block_id: &str) -> RexResult<()> {
-        self.check_block(session_id, block_id)
-    }
-
-    pub fn write_without_stream(
-        &self,
-        session_id: &str,
-        block_id: &str,
-        data: &[u8],
-    ) -> RexResult<usize> {
-        self.check_block(session_id, block_id)?;
+    pub fn write_without_stream(&self, block_id: &str, data: &[u8]) -> RexResult<usize> {
+        #[cfg(test)]
+        self.note("write_without_stream");
+        let _ = block_id;
         Ok(data.len())
     }
 
-    pub fn resize(&self, session_id: &str, block_id: &str, cols: u16, rows: u16) -> RexResult<()> {
-        self.check_block(session_id, block_id)?;
+    pub fn resize(&self, block_id: &str, cols: u16, rows: u16) -> RexResult<()> {
+        #[cfg(test)]
+        self.note("resize");
+        let _ = block_id;
         *self.size.lock().expect("fake size") = (cols, rows);
-        Ok(())
-    }
-
-    fn check_session(&self, session_id: &str) -> RexResult<()> {
-        if session_id != self.session_id {
-            return Err(RexError::new(
-                "session_not_found",
-                format!("no session {session_id}"),
-            ));
-        }
-        Ok(())
-    }
-
-    fn check_block(&self, session_id: &str, block_id: &str) -> RexResult<()> {
-        self.check_session(session_id)?;
-        if block_id != self.block_id {
-            return Err(RexError::new("not_found", format!("no block {block_id}")));
-        }
         Ok(())
     }
 }

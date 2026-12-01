@@ -375,6 +375,44 @@ arrived with. The same ownership rules as `pohunek attach` apply, because the
 bytes travel the same path a client typed in: the admitted peer is the same
 account, and a connection that is not attached to the session cannot type at all.
 
+## What a request waits for
+
+Every Rex request that names a session, a window or a block needs the daemon's
+session list, and that list is not cheap to read: the daemon serialises every
+session it knows, which on a working host is hundreds of them and hundreds of
+kilobytes, and one read measured tens of milliseconds on a host with 316
+sessions. The control connection answers one request at a time, so a keystroke
+used to wait behind the list read of the mouse move before it, and Rex.app's own
+mouse moves and status polls filled that queue.
+
+The bridge keeps the list instead. One read becomes a snapshot: the sessions a
+client sees, their windows, the block of each window, and the size of each
+terminal. A background task keeps it fresh, woken by the Pohunek session events
+the bridge already subscribes to and never reading more than once per half
+second, and at least once every two seconds. A request reads the snapshot and
+never runs a read of its own; the first read happens before the socket opens, so
+even the first request finds one.
+
+A snapshot is a moment old, and the bridge never lets that widen what a client may
+do. A write, a resize, an attach and the bytes of a keystroke all go to the
+daemon, which is the authority on whether the session still exists, so a session
+that has just been removed cannot be written into even while the snapshot still
+lists it. A block the snapshot does not know is refused and the refresher is asked
+for a new read, so a block that was created a moment ago is refused for one refresh
+and then served; a block the snapshot knows under another session is refused for
+good. The admission gate reads the live pids straight from the daemon for the same
+reason: a snapshot a moment behind must not decide who may connect.
+
+The snapshot is bounded as well: at most 4096 sessions and 4096 blocks. A daemon
+that reports more is not stored at all, the previous snapshot stays, and every
+lookup of something the snapshot does not hold is refused rather than answered
+from half a list.
+
+What the catalogue takes off the request lane, measured on the host above: a
+keystroke went from 53 ms to the time of the write into its own data stream, a
+status poll from 117 ms (two list reads) to the answer the source already holds,
+and a `session.view` from 60 ms to a copy of the snapshot.
+
 ## Rex host spike
 
 `crates/pohunek-rex-host` is the spike that serves Pohunek sessions through the
