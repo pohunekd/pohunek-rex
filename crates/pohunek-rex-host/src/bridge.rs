@@ -37,7 +37,10 @@ use tokio_tungstenite::WebSocketStream;
 
 use crate::admission::{self, Gate, Refusal, ScopeId};
 use crate::backend::pohunek::Pohunek;
-use crate::backend::{fake, Backend, Model, RexError, RexResult, Source, Window, TERMINAL_CREATOR};
+use crate::backend::{
+    fake, Backend, Entry, Model, RexError, RexResult, Source, Window, TERMINAL_CREATOR,
+};
+use crate::catalogue;
 use crate::ghostsnap::Snapshot;
 use crate::help;
 use crate::keys;
@@ -446,11 +449,11 @@ pub async fn run(options: Options) -> Result<()> {
     let revision = read_revision(&revision_file)?;
 
     let backend = if options.fake() {
-        Backend::Fake(fake::Fake::new(fake::SCREEN))
+        Backend::fake(fake::Fake::new(fake::SCREEN))
     } else {
         let socket = Pohunek::socket_from(&options.pohunek_socket)
             .map_err(|error| anyhow::anyhow!(error.message))?;
-        Backend::Pohunek(Pohunek::new(socket))
+        Backend::pohunek(Pohunek::new(socket))
     };
 
     let admission = Gate::new(options.allow_remote_hosts.clone())
@@ -485,6 +488,31 @@ pub async fn run(options: Options) -> Result<()> {
         live_scope_timeout: options.live_scope_timeout,
     });
 
+    // The first read of the session list happens before the socket opens, so
+    // the requests that arrive first find a snapshot and never wait for one.
+    //
+    // A read that does not fit the catalogue ends the start: a bridge that
+    // served it would have to read the whole list on the request lane for every
+    // request and refuse every block it never stored, which is worse than a
+    // process that says why it will not run.
+    match inner.backend.refresh().await {
+        Ok(_) => {}
+        Err(error) if error.code == catalogue::LIMITS_EXCEEDED => {
+            return Err(anyhow::anyhow!(
+                "the session list cannot be kept: {}",
+                error.message
+            ));
+        }
+        Err(error) => {
+            tracing::info!(
+                event = "catalogue.cold_read_failed",
+                code = error.code,
+                message = %error.message,
+                "the first read failed; the first request reads the list itself"
+            );
+        }
+    }
+
     let listener = bind(&options.listen)?;
     tracing::info!(
         event = "bridge.listen",
@@ -494,7 +522,10 @@ pub async fn run(options: Options) -> Result<()> {
         "bridge listening"
     );
 
-    if let Backend::Pohunek(_) = inner.backend {
+    let refreshing = inner.clone();
+    tokio::spawn(async move { refresh_loop(refreshing).await });
+
+    if inner.backend.is_pohunek() {
         let events = inner.clone();
         tokio::spawn(async move { events_loop(events).await });
     }
@@ -1797,15 +1828,18 @@ async fn data_connection(
         return;
     }
 
-    // Every attach uses the size the daemon reports for the session, so opening
-    // a stream to read a block never resizes the live PTY. A Rex client's own
-    // resize goes through `session.resize`, which changes that same size.
+    // The attach carries the size the block has right now, read from the daemon
+    // on this data task and never from the snapshot: attaching resizes the PTY,
+    // and the snapshot can be a refresh behind a resize, so a remembered size
+    // here would move every client's terminal back to it. When the size cannot
+    // be read the attach carries none and the worker keeps its geometry; the
+    // snapshot's size is then only what this stream draws with.
     //
-    // The stamp is taken before the size is read: a resize applied while this
-    // call is in flight gets a newer stamp, so the check after the slot is
-    // bound sees it and corrects the message this stream opens with. Rex.app
-    // does resize while its stream opens (two of those in the owner's log are
-    // 26 and 57 ms before the same block's `data.welcome`).
+    // The stamp is taken before the stream opens: a resize applied while this
+    // call is in flight gets a newer stamp, so the check after the slot is bound
+    // sees it and corrects the message this stream opens with. Rex.app does
+    // resize while its stream opens (two of those in the owner's log are 26 and
+    // 57 ms before the same block's `data.welcome`).
     let size_stamp = inner.size_stamp();
     let (source, announced) = match inner
         .backend
@@ -2421,8 +2455,7 @@ async fn client_key(inner: &Arc<Inner>, conn: &mut Conn, payload: &Value) -> Rex
     let key = payload.get("key").cloned().unwrap_or_else(|| json!({}));
     let event =
         keys::KeyEvent::parse(&key).map_err(|message| RexError::new("bad_request", message))?;
-    inner.backend.ensure_block(&session_id, &block_id).await?;
-    let target = input_target(inner, conn, &block_id)?;
+    let target = typing_target(inner, conn, &session_id, &block_id).await?;
     let bytes = keys::encode(&event, &target.modes);
     target.write(&block_id, &bytes).await?;
     Ok(json!({ "handled": false }))
@@ -2504,28 +2537,30 @@ async fn block_event(inner: &Arc<Inner>, conn: &mut Conn, payload: &Value) -> Re
         "input event"
     );
     require_attach(conn, &session_id)?;
-    inner.backend.ensure_block(&session_id, &block_id).await?;
     let inner_payload = event.get("payload").cloned().unwrap_or_else(|| json!({}));
     match kind {
-        "focus" => Ok(json!({})),
+        "focus" => {
+            inner.backend.ensure_block(&session_id, &block_id).await?;
+            Ok(json!({}))
+        }
         // The input kinds are encoded into the bytes a program reads and go
         // into the session through the client's own data stream. The modes and
         // the sender are read from one entry, so a key is encoded for the very
         // stream its bytes travel on.
         "key" => {
+            let target = typing_target(inner, conn, &session_id, &block_id).await?;
             let key = keys::KeyEvent::parse(&inner_payload)
                 .map_err(|message| RexError::new("bad_request", message))?;
-            let target = input_target(inner, conn, &block_id)?;
             let bytes = keys::encode(&key, &target.modes);
             target.write(&block_id, &bytes).await?;
             Ok(json!({}))
         }
         "paste" => {
+            let target = typing_target(inner, conn, &session_id, &block_id).await?;
             let text = inner_payload
                 .get("text")
                 .and_then(Value::as_str)
                 .ok_or_else(|| RexError::new("bad_request", "a paste event needs its text"))?;
-            let target = input_target(inner, conn, &block_id)?;
             let bytes = keys::paste(text, &target.modes);
             target.write(&block_id, &bytes).await?;
             Ok(json!({}))
@@ -2533,14 +2568,14 @@ async fn block_event(inner: &Arc<Inner>, conn: &mut Conn, payload: &Value) -> Re
         // A mouse or wheel event reaches the program only when it asked for
         // mouse reporting; otherwise the click belongs to the client.
         "mouse" => {
-            let target = input_target(inner, conn, &block_id)?;
+            let target = typing_target(inner, conn, &session_id, &block_id).await?;
             let bytes = keys::mouse(&inner_payload, &target.modes)
                 .map_err(|message| RexError::new("bad_request", message))?;
             target.write(&block_id, &bytes).await?;
             Ok(json!({}))
         }
         "wheel" => {
-            let target = input_target(inner, conn, &block_id)?;
+            let target = typing_target(inner, conn, &session_id, &block_id).await?;
             let bytes = keys::wheel(&inner_payload, &target.modes)
                 .map_err(|message| RexError::new("bad_request", message))?;
             target.write(&block_id, &bytes).await?;
@@ -2571,6 +2606,30 @@ fn input_target(inner: &Arc<Inner>, conn: &Conn, block_id: &str) -> RexResult<In
                  open one with data.connect and try again",
             )
         })
+}
+
+/// Where one client's typing goes, and what proves it may type there.
+///
+/// A bound data stream is the proof: `data.connect` checked that the block
+/// belongs to the session before the slot was bound, the slot is keyed by the
+/// client that bound it, and it is dropped when that stream ends. So the hot
+/// path of a keystroke or a mouse move asks nobody and writes into the stream
+/// the client itself opened. Without a slot the block is checked against the
+/// session: a client that never opened a stream is told why, and a block that
+/// is not in the session is refused as it always was.
+async fn typing_target(
+    inner: &Arc<Inner>,
+    conn: &Conn,
+    session_id: &str,
+    block_id: &str,
+) -> RexResult<InputTarget> {
+    match input_target(inner, conn, block_id) {
+        Ok(target) => Ok(target),
+        Err(conflict) => {
+            inner.backend.ensure_block(session_id, block_id).await?;
+            Err(conflict)
+        }
+    }
 }
 
 /// Write bytes the client sent as bytes, which is what `block.method write`
@@ -2703,7 +2762,114 @@ fn load_snapshot(path: &Path) -> Result<Vec<u8>> {
     Ok(through_finish.to_vec())
 }
 
-/// Follow Pohunek events and tell the Rex clients when the tree changed (G3).
+/// Keep the catalogue fresh: one read soon after a wake, and one at least as
+/// often as its longest interval.
+///
+/// This is the only place that reads the list on a running bridge, and it is a
+/// task of its own so that no request ever waits for it. The interval bound
+/// inside the catalogue turns a storm of wakes into one read, and a wake that
+/// arrives inside the interval waits out the rest of it instead of being lost,
+/// so a session event is followed by a read within one interval.
+///
+/// It is also what tells the Rex clients that the tree changed: it emits from
+/// the snapshot it has just stored, never from one taken before the event that
+/// asked for the read, and only when that snapshot differs from the previous
+/// one, so a read that found the same tree makes nobody redraw.
+async fn refresh_loop(inner: Arc<Inner>) {
+    let mut failing = false;
+    loop {
+        inner.backend.wait_for_refresh().await;
+        let wait = inner.backend.catalogue().until_next_allowed();
+        if !wait.is_zero() {
+            tokio::time::sleep(wait).await;
+        }
+        let attempt = inner.backend.refresh().await;
+        let note = refresh_note(&mut failing, attempt.is_err());
+        if note == RefreshNote::Recovered {
+            tracing::warn!(
+                event = "catalogue.refreshed_again",
+                "the session list reads again"
+            );
+        }
+        match attempt {
+            Ok(refreshed) => {
+                let Some(refreshed) = refreshed else {
+                    continue;
+                };
+                tracing::debug!(
+                    event = "catalogue.refreshed",
+                    sessions = refreshed.snapshot.sessions().len(),
+                    listed = refreshed.snapshot.listed(),
+                    changed = refreshed.changed,
+                    "session list read"
+                );
+                if refreshed.changed {
+                    publish_session_view(&inner, refreshed.snapshot.sessions());
+                }
+            }
+            Err(error) => {
+                // One warn per transition: a daemon that stays away must not
+                // fill the log with the same line. The snapshot stays as it is
+                // and every write still goes to the daemon, so an old snapshot
+                // can only show an old name or size for a while.
+                if note == RefreshNote::Warned {
+                    tracing::warn!(
+                        event = "catalogue.refresh_failed",
+                        code = error.code,
+                        message = %error.message,
+                        "kept the snapshot"
+                    );
+                } else {
+                    tracing::debug!(
+                        event = "catalogue.refresh_failed",
+                        code = error.code,
+                        message = %error.message,
+                        "still failing"
+                    );
+                }
+                continue;
+            }
+        }
+    }
+}
+
+/// What the refresh loop has to say about one attempt.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum RefreshNote {
+    /// The first failure after a read that worked: the one warning.
+    Warned,
+    /// A failure while it is already failing: debug, not another warning.
+    StillFailing,
+    /// A read that worked after a failure: the one warning that says so.
+    Recovered,
+    /// A read that worked and nothing changed: nothing to say.
+    Read,
+}
+
+/// One warn per transition, and never one per attempt.
+///
+/// A daemon that stays away must not fill the log with the same line, and a
+/// bridge that comes back must be visible. `failing` carries the state between
+/// attempts.
+fn refresh_note(failing: &mut bool, failed: bool) -> RefreshNote {
+    match (failed, *failing) {
+        (true, false) => {
+            *failing = true;
+            RefreshNote::Warned
+        }
+        (true, true) => RefreshNote::StillFailing,
+        (false, true) => {
+            *failing = false;
+            RefreshNote::Recovered
+        }
+        (false, false) => RefreshNote::Read,
+    }
+}
+
+/// Follow Pohunek events and ask the catalogue to read the list again (G3).
+///
+/// The wake only asks; [`refresh_loop`] does the read and the emission, so the
+/// clients are told from the snapshot that includes the event.
 async fn events_loop(inner: Arc<Inner>) {
     loop {
         match subscribe_events(&inner).await {
@@ -2717,9 +2883,8 @@ async fn events_loop(inner: Arc<Inner>) {
 }
 
 async fn subscribe_events(inner: &Arc<Inner>) -> Result<()> {
-    let socket = match &inner.backend {
-        Backend::Pohunek(pohunek) => pohunek.socket().to_path_buf(),
-        Backend::Fake(_) => return Ok(()),
+    let Some(socket) = inner.backend.socket().map(Path::to_path_buf) else {
+        return Ok(());
     };
     let client = pohunek_client::Client::connect_local_with_options(
         socket,
@@ -2755,63 +2920,67 @@ async fn subscribe_events(inner: &Arc<Inner>) -> Result<()> {
         ) {
             continue;
         }
-        let revision = inner.next_revision();
-        let sessions = match inner.backend.sessions().await {
-            Ok(sessions) => sessions,
-            Err(error) => {
-                tracing::info!(
-                    event = "events.sessions_failed",
-                    code = error.code,
-                    "skipped"
-                );
-                continue;
-            }
-        };
-        let payload = json!({
-            "type": "session_view_changed",
-            "payload": { "revision": revision },
-        });
-        let mut sent = 0;
-        let mut slow = 0;
-        let subscribers = {
-            let subscribers = inner.subscribers.lock().expect("subscribers");
-            subscribers.clone()
-        };
-        for entry in &sessions {
-            let event = json!({
-                "type": "session_event",
-                "payload": {
-                    "session_id": entry.id,
-                    "event": payload,
-                },
-            });
-            for subscriber in &subscribers {
-                // One client that stops reading must not stall the tree events
-                // of every other client.
-                match subscriber.try_send(event.clone()) {
-                    Ok(()) => sent += 1,
-                    Err(mpsc::error::TrySendError::Full(_)) => slow += 1,
-                    Err(mpsc::error::TrySendError::Closed(_)) => {}
-                }
-            }
-        }
-        if slow > 0 {
-            tracing::info!(event = "events.slow_subscriber", dropped = slow, "dropped");
-            inner
-                .subscribers
-                .lock()
-                .expect("subscribers")
-                .retain(|sender| !sender.is_closed());
-        }
-        tracing::info!(
-            event = "events.session_view_changed",
-            revision,
-            sessions = sessions.len(),
-            deliveries = sent,
-            "emitted"
-        );
+        // A session event is the reason a snapshot goes stale. The wake only
+        // asks for the read: the emission happens in the refresh loop, from the
+        // snapshot that includes this event. Emitting here would send the tree
+        // the client already had, with a fresh revision, and nothing would emit
+        // again once the new snapshot landed.
+        inner.backend.catalogue().wake();
     }
     Ok(())
+}
+
+/// Tell every subscribed client that the tree changed.
+///
+/// Called with the snapshot the refresh loop has just stored, so a client that
+/// reloads from it sees the sessions the event was about. One message per
+/// session of the snapshot, because that is the shape the protocol gives a
+/// session event.
+fn publish_session_view(inner: &Arc<Inner>, sessions: &[Entry]) {
+    let revision = inner.next_revision();
+    let payload = json!({
+        "type": "session_view_changed",
+        "payload": { "revision": revision },
+    });
+    let mut sent = 0;
+    let mut slow = 0;
+    let subscribers = {
+        let subscribers = inner.subscribers.lock().expect("subscribers");
+        subscribers.clone()
+    };
+    for entry in sessions {
+        let event = json!({
+            "type": "session_event",
+            "payload": {
+                "session_id": entry.id,
+                "event": payload,
+            },
+        });
+        for subscriber in &subscribers {
+            // One client that stops reading must not stall the tree events
+            // of every other client.
+            match subscriber.try_send(event.clone()) {
+                Ok(()) => sent += 1,
+                Err(mpsc::error::TrySendError::Full(_)) => slow += 1,
+                Err(mpsc::error::TrySendError::Closed(_)) => {}
+            }
+        }
+    }
+    if slow > 0 {
+        tracing::info!(event = "events.slow_subscriber", dropped = slow, "dropped");
+        inner
+            .subscribers
+            .lock()
+            .expect("subscribers")
+            .retain(|sender| !sender.is_closed());
+    }
+    tracing::info!(
+        event = "events.session_view_changed",
+        revision,
+        sessions = sessions.len(),
+        deliveries = sent,
+        "emitted"
+    );
 }
 
 fn random_bytes(length: usize) -> Vec<u8> {
@@ -3101,7 +3270,7 @@ mod tests {
     /// resize announcement are exercised without a daemon or a socket.
     fn test_inner() -> Arc<Inner> {
         Arc::new(Inner {
-            backend: Backend::Fake(fake::Fake::new(fake::SCREEN)),
+            backend: Backend::fake(fake::Fake::new(fake::SCREEN)),
             snapshot: Vec::new(),
             tickets: Mutex::new(HashMap::new()),
             inputs: Mutex::new(InputSlots::default()),
@@ -3939,6 +4108,432 @@ mod tests {
             b"\x1bOA".to_vec(),
             "an arrow key under application cursor keys is the ESC O form"
         );
+    }
+
+    fn a_key_payload(text: &str) -> Value {
+        json!({
+            "key": "key_a",
+            "mods": "",
+            "consumed_mods": "",
+            "text": text,
+            "unshifted_codepoint": 97,
+            "composing": false,
+            "action": "press",
+        })
+    }
+
+    /// A client that holds a data stream to a block types into it without the
+    /// bridge asking the source anything.
+    ///
+    /// `data.connect` checked that the block is in the session before the slot
+    /// was bound, the slot is keyed by the client that bound it, and it is
+    /// dropped when its stream ends, so the bound stream is the proof. The list
+    /// read is what used to happen here, once per keystroke and once per mouse
+    /// move, and it is what made typing wait.
+    #[tokio::test]
+    async fn a_bound_stream_types_without_asking_the_source() {
+        let inner = test_inner();
+        let session_id = inner.backend.sessions().await.expect("sessions")[0]
+            .id
+            .clone();
+        // A block the snapshot does not list at all: only the slot can accept
+        // it, so a served event can only have skipped the source.
+        let block_id = "block:not-in-the-list";
+        let (input, mut input_rx) = mpsc::channel::<Vec<u8>>(8);
+        inner.bind_input(
+            "client:test",
+            1,
+            block_id,
+            input,
+            Arc::new(Mutex::new(TerminalModes::default())),
+        );
+        let fake = inner.backend.fake_source().expect("the fake source");
+        fake.clear_calls();
+
+        let mut conn = test_conn(&session_id);
+        let answer = handle_request(
+            &inner,
+            &mut conn,
+            "block.event",
+            &json!({
+                "session_id": session_id,
+                "block_id": block_id,
+                "event": { "type": "key", "payload": a_key_payload("a") },
+            }),
+        )
+        .await;
+        assert!(
+            answer.is_ok(),
+            "the bound stream is the proof: {:?}",
+            answer.err().map(|error| error.code)
+        );
+        assert_eq!(
+            input_rx.recv().await.expect("the key reached the stream"),
+            b"a".to_vec()
+        );
+        assert_eq!(
+            fake.calls("fetch"),
+            0,
+            "a keystroke never reads the session list"
+        );
+    }
+
+    /// The proof belongs to the client that bound the stream, and to nobody
+    /// else: another connection that names the same block is refused.
+    #[tokio::test]
+    async fn a_bound_stream_proves_ownership_only_for_the_client_that_bound_it() {
+        let inner = test_inner();
+        let session_id = inner.backend.sessions().await.expect("sessions")[0]
+            .id
+            .clone();
+        let block_id = "block:not-in-the-list";
+        let (input, mut input_rx) = mpsc::channel::<Vec<u8>>(8);
+        inner.bind_input(
+            "client:test",
+            1,
+            block_id,
+            input,
+            Arc::new(Mutex::new(TerminalModes::default())),
+        );
+
+        let mut other = test_conn(&session_id);
+        other.client_id = "client:other".to_string();
+        let refused = handle_request(
+            &inner,
+            &mut other,
+            "block.event",
+            &json!({
+                "session_id": session_id,
+                "block_id": block_id,
+                "event": { "type": "key", "payload": a_key_payload("a") },
+            }),
+        )
+        .await
+        .expect_err("another client's bound stream is not this one's proof");
+        assert_eq!(refused.code, "not_found");
+        assert!(
+            input_rx.try_recv().is_err(),
+            "nothing of another client's typing reaches a stream it did not open"
+        );
+    }
+
+    /// Once the stream ends, the proof is gone and the source is asked again.
+    #[tokio::test]
+    async fn a_key_after_its_stream_ended_asks_the_source_again() {
+        let inner = test_inner();
+        let session_id = inner.backend.sessions().await.expect("sessions")[0]
+            .id
+            .clone();
+        let block_id = "block:not-in-the-list";
+        let (input, mut input_rx) = mpsc::channel::<Vec<u8>>(8);
+        inner.bind_input(
+            "client:test",
+            1,
+            block_id,
+            input,
+            Arc::new(Mutex::new(TerminalModes::default())),
+        );
+        inner.release_input("client:test", block_id, 1);
+        let fake = inner.backend.fake_source().expect("the fake source");
+        fake.clear_calls();
+
+        let mut conn = test_conn(&session_id);
+        let refused = handle_request(
+            &inner,
+            &mut conn,
+            "block.event",
+            &json!({
+                "session_id": session_id,
+                "block_id": block_id,
+                "event": { "type": "key", "payload": a_key_payload("a") },
+            }),
+        )
+        .await
+        .expect_err("a block the source does not list is not typed into");
+        assert_eq!(
+            refused.code, "not_found",
+            "the source decides again once the stream is gone"
+        );
+        assert_eq!(
+            fake.calls("fetch"),
+            0,
+            "a refusal never reads the session list on the request lane either"
+        );
+        assert!(input_rx.try_recv().is_err());
+    }
+
+    /// The five status methods a client polls for a window's header are
+    /// answered without reading the session list, which they used to do one and
+    /// two times each.
+    #[tokio::test]
+    async fn a_status_poll_does_not_read_the_session_list() {
+        let inner = test_inner();
+        let session_id = inner.backend.sessions().await.expect("sessions")[0]
+            .id
+            .clone();
+        let block_id = inner
+            .backend
+            .model(&session_id)
+            .await
+            .expect("model")
+            .windows[0]
+            .block_id
+            .clone();
+        let fake = inner.backend.fake_source().expect("the fake source");
+        fake.clear_calls();
+        let mut conn = test_conn(&session_id);
+
+        for method in ["process", "ports", "title", "pwd", "program_status"] {
+            handle_request(
+                &inner,
+                &mut conn,
+                "block.method",
+                &json!({
+                    "session_id": session_id,
+                    "block_id": block_id,
+                    "method": method,
+                    "args": {},
+                }),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{method} is served: {}", error.message));
+        }
+        assert_eq!(
+            fake.calls("fetch"),
+            0,
+            "a status poll answers from what the bridge already holds"
+        );
+    }
+
+    /// A read never waits for a refresh: with a source that answers in a
+    /// minute, every request that reads the tree still answers at once.
+    #[tokio::test]
+    async fn a_request_never_waits_for_a_refresh() {
+        let inner = test_inner();
+        let session_id = inner.backend.sessions().await.expect("sessions")[0]
+            .id
+            .clone();
+        let block_id = inner
+            .backend
+            .model(&session_id)
+            .await
+            .expect("model")
+            .windows[0]
+            .block_id
+            .clone();
+        let fake = inner.backend.fake_source().expect("the fake source");
+        fake.set_delay(Duration::from_secs(60));
+
+        let mut conn = test_conn(&session_id);
+        let view = tokio::time::timeout(
+            Duration::from_secs(1),
+            handle_request(
+                &inner,
+                &mut conn,
+                "session.view",
+                &json!({ "session_id": session_id }),
+            ),
+        )
+        .await
+        .expect("a view does not wait for a read")
+        .expect("the view is served");
+        assert_eq!(
+            view.get("session_id").and_then(Value::as_str),
+            Some(session_id.as_str()),
+            "the view names the session"
+        );
+
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            handle_request(
+                &inner,
+                &mut conn,
+                "block.method",
+                &json!({
+                    "session_id": session_id,
+                    "block_id": block_id,
+                    "method": "process",
+                    "args": {},
+                }),
+            ),
+        )
+        .await
+        .expect("a block method does not wait for a read")
+        .expect("the method is served");
+    }
+
+    /// A resize that the snapshot has not seen yet is not undone by the next
+    /// stream: the attach asks the source for the size the PTY has now, and the
+    /// stream announces that size.
+    #[tokio::test]
+    async fn a_stream_opened_after_a_resize_keeps_the_new_size() {
+        let inner = test_inner();
+        let session_id = inner.backend.sessions().await.expect("sessions")[0]
+            .id
+            .clone();
+        let block_id = inner
+            .backend
+            .model(&session_id)
+            .await
+            .expect("model")
+            .windows[0]
+            .block_id
+            .clone();
+        // The bridge has read the list, so the snapshot says 80x24.
+        inner.backend.refresh().await.expect("the first read");
+        let before = inner
+            .backend
+            .catalogue()
+            .current()
+            .expect("a snapshot")
+            .block(&session_id, &block_id)
+            .expect("the block")
+            .size;
+        assert_eq!(before, Some((80, 24)), "the snapshot still says 80x24");
+
+        // Rex.app resizes, and then opens its stream before the next refresh.
+        inner
+            .backend
+            .resize(&session_id, &block_id, 100, 30)
+            .await
+            .expect("resize");
+        let (_, announced) = inner
+            .backend
+            .open_data(&session_id, &block_id)
+            .await
+            .expect("the stream opens");
+
+        assert_eq!(
+            announced,
+            Some((100, 30)),
+            "the stream announces the size the PTY has now, not the snapshot's"
+        );
+        let pty = inner
+            .backend
+            .fake_source()
+            .expect("the fake source")
+            .block_size(&block_id);
+        assert_eq!(
+            pty,
+            Some((100, 30)),
+            "the attach did not push the live PTY back to the snapshot's size"
+        );
+    }
+
+    /// One warn per transition, not one per attempt.
+    #[test]
+    fn a_failing_refresh_warns_once_and_says_when_it_reads_again() {
+        let mut failing = false;
+        assert_eq!(refresh_note(&mut failing, false), RefreshNote::Read);
+        assert_eq!(
+            refresh_note(&mut failing, true),
+            RefreshNote::Warned,
+            "the first failure is the one warning"
+        );
+        assert_eq!(
+            refresh_note(&mut failing, true),
+            RefreshNote::StillFailing,
+            "a failure while it is failing is debug, not another warning"
+        );
+        assert_eq!(
+            refresh_note(&mut failing, false),
+            RefreshNote::Recovered,
+            "the read that works again says so once"
+        );
+        assert_eq!(refresh_note(&mut failing, false), RefreshNote::Read);
+        assert!(!failing, "the state went back to reading");
+    }
+
+    /// A session that appears reaches the clients after one refresh, and the
+    /// event carries the session the client could not see before.
+    #[tokio::test(start_paused = true)]
+    async fn a_new_session_reaches_the_clients_after_one_refresh() {
+        let inner = test_inner();
+        // The bridge reads the list before it binds, as `run` does.
+        inner.backend.refresh().await.expect("the first read");
+        let (sender, mut receiver) = mpsc::channel(16);
+        inner.subscribers.lock().expect("subscribers").push(sender);
+        let refresher = tokio::spawn(refresh_loop(inner.clone()));
+
+        inner
+            .backend
+            .fake_source()
+            .expect("the fake source")
+            .add_session("session:two", "block:two");
+        inner.backend.catalogue().wake();
+
+        // One message per session of the new snapshot, in order: the session
+        // that was there, and the one the client could not see before.
+        let mut sessions = Vec::new();
+        let mut revisions = Vec::new();
+        for _ in 0..2 {
+            let event = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+                .await
+                .expect("the tree change reaches the client")
+                .expect("the channel is open");
+            assert_eq!(event["type"], "session_event");
+            assert_eq!(
+                event["payload"]["event"]["type"], "session_view_changed",
+                "a reload is what the client is asked for"
+            );
+            sessions.push(
+                event["payload"]["session_id"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string(),
+            );
+            revisions.push(event["payload"]["event"]["payload"]["revision"].clone());
+        }
+        assert_eq!(
+            sessions.last().map(String::as_str),
+            Some("session:two"),
+            "the client is told about the session it could not see"
+        );
+        assert_eq!(
+            revisions[0], revisions[1],
+            "both messages are one emission, with one revision"
+        );
+        assert!(
+            receiver.try_recv().is_err(),
+            "one message per session, no more"
+        );
+        refresher.abort();
+    }
+
+    /// A read that found the same tree tells nobody: the client redraws on the
+    /// events that mean something, not on every refresh tick.
+    #[tokio::test(start_paused = true)]
+    async fn a_refresh_that_finds_the_same_tree_tells_nobody() {
+        let inner = test_inner();
+        inner.backend.refresh().await.expect("the first read");
+        let (sender, mut receiver) = mpsc::channel(16);
+        inner.subscribers.lock().expect("subscribers").push(sender);
+        let refresher = tokio::spawn(refresh_loop(inner.clone()));
+        inner.backend.catalogue().wake();
+
+        // Let the refresher run until it has read at least once more: the
+        // paused clock advances to its sleep on its own.
+        let reads = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let calls = inner
+                    .backend
+                    .fake_source()
+                    .expect("the fake source")
+                    .calls("fetch");
+                if calls > 1 {
+                    return calls;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the refresher reads again");
+        assert!(reads > 1, "the reader ran");
+        assert!(
+            receiver.try_recv().is_err(),
+            "an unchanged tree is not a reason to redraw"
+        );
+        refresher.abort();
     }
 
     /// A key types the same bytes whether it comes on the binding path or as a

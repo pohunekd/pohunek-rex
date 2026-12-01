@@ -31,3 +31,8 @@ tokio-tungstenite = "0.29"
 toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["json"] }
+
+[dev-dependencies]
+# `start_paused` and `advance`: the catalogue's interval tests must not depend
+# on the real clock.
+tokio = { version = "1", features = ["test-util"] }

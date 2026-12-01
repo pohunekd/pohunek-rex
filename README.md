@@ -290,7 +290,17 @@ The Rex terminal stream carries the host's `resize` message right after the
 snapshot and another each time the size changes. That second message is what
 moves a Rex.app grid: a client that never receives one keeps drawing the size it
 opened the stream with, so the terminal stays narrow while the PTY itself is
-resized. The bridge therefore announces every applied resize on every data
+resized.
+
+The size a stream opens with is read from the daemon when the stream opens, on
+that stream's own task, not from the catalogue: attaching to a Pohunek session
+resizes its PTY to the geometry the attach carries, so a size remembered from the
+last refresh would move the terminal back every time a client opened a stream
+after a resize. Rex.app does resize while its stream opens, and the owner's log
+has two of those 26 and 57 ms before the same block's `data.welcome`. When the
+daemon cannot be asked, the attach carries no geometry at all and the worker
+keeps the size it has; the catalogue's size is then only what the new stream
+draws with, and the next `resize` corrects it. The bridge therefore announces every applied resize on every data
 stream of the block, placed between complete escape sequences and between
 complete UTF-8 characters, so it cannot land inside a program's own sequence or
 split a character.
@@ -374,6 +384,60 @@ event like any other, and the debug log keeps only the names of the fields it
 arrived with. The same ownership rules as `pohunek attach` apply, because the
 bytes travel the same path a client typed in: the admitted peer is the same
 account, and a connection that is not attached to the session cannot type at all.
+
+## What a request waits for
+
+Every Rex request that names a session, a window or a block needs the daemon's
+session list, and that list is not cheap to read: the daemon serialises every
+session it knows, which on a working host is hundreds of them and hundreds of
+kilobytes, and one read measured tens of milliseconds on a host with 316
+sessions. The control connection answers one request at a time, so a keystroke
+used to wait behind the list read of the mouse move before it, and Rex.app's own
+mouse moves and status polls filled that queue.
+
+The bridge keeps the list instead. One read becomes a snapshot: the sessions a
+client sees, their windows, the block of each window, and the size of each
+terminal. A background task keeps it fresh, woken by the Pohunek session events
+the bridge already subscribes to and never reading more than once per half
+second, and at least once every two seconds. A wake that arrives sooner than that
+is not dropped: the task waits out the rest of the half second and reads then, so
+a session event is followed by a read within one interval. A request reads the
+snapshot and never runs a read of its own; the first read happens before the
+socket opens, so even the first request finds one.
+
+The clients are told from the snapshot that includes the event, never from one
+taken before it, and only when that snapshot differs from the one before. A
+refresh that found the same tree makes nobody redraw, and a client that reloads
+on a session event sees the session the event was about.
+
+A snapshot is a moment old, and the bridge never lets that widen what a client may
+do. A write, a resize, an attach and the bytes of a keystroke all go to the
+daemon, which is the authority on whether the session still exists, so a session
+that has just been removed cannot be written into even while the snapshot still
+lists it. A block the snapshot does not know is refused and the refresher is asked
+for a new read, so a block that was created a moment ago is refused for one refresh
+and then served; a block the snapshot knows under another session is refused for
+good. The admission gate reads the live pids straight from the daemon for the same
+reason: a snapshot a moment behind must not decide who may connect.
+
+The snapshot is bounded as well: at most 4096 sessions and 4096 blocks. A daemon
+that reports more is not stored at all, the previous snapshot stays, and every
+lookup of something the snapshot does not hold is refused rather than answered
+from half a list. A bridge that cannot store its very first read refuses to
+start and says how many sessions the daemon reports, because serving such a host
+would mean reading the whole list in the request lane for every request, which is
+the thing this bridge does not do. A read that fails after that keeps the last
+snapshot and logs one warning per transition, not one per attempt; an old snapshot
+can only show an old name or size, because every write, resize and attach still
+goes to the daemon.
+
+What the catalogue takes off the request lane, measured before the change on
+the host above and expected after it, not measured after it: a keystroke was
+53 ms and is now the write into its own data stream, a status poll was 117 ms
+(two list reads) and is now the answer the source already holds, and a
+`session.view` was 60 ms and is now a copy of the snapshot. The bridge side of
+those numbers is the same in both cases: no daemon call is left in either path,
+which is what the tests pin.
 
 ## Rex host spike
 

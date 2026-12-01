@@ -13,6 +13,7 @@
 pub mod admission;
 mod backend;
 mod bridge;
+mod catalogue;
 mod cli;
 mod config;
 mod doctor;

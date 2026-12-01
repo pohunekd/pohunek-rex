@@ -4,19 +4,28 @@
 //! window is the root or one of its descendants, from the tree logic of
 //! `crates/pohunek-rex`'s `tree.rs`, reused as a path dependency. Each window
 //! holds one block, and the block's data connection is a raw Pohunek attach.
+//!
+//! Nothing here reads the session list on a request: [`Pohunek::fetch`] is the
+//! one read, and the catalogue keeps it. A block method answers its constant
+//! answer from what the snapshot already says, and every call that must reach the
+//! daemon takes the Pohunek id the snapshot gave. The one filtered list is
+//! [`Pohunek::block_size`], which asks for a single session's PTY size when a
+//! data stream opens, on the data task: a size from the snapshot could be a
+//! refresh behind a resize, and an attach that carries it moves the PTY back.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use pohunek_client::protocol::method::{SessionAttach, SessionList, SessionRead, SessionResize};
 use pohunek_client::protocol::{
-    SessionAttachParams, SessionId, SessionListParams, SessionReadParams, SessionResizeParams,
-    SessionState, TerminalDimensions,
+    SessionAttachParams, SessionId, SessionListFilter, SessionListParams, SessionReadParams,
+    SessionResizeParams, SessionState, TerminalDimensions,
 };
 use pohunek_client::{attach_raw_local_with_options, Client, ClientOptions, OriginSource};
 use serde_json::{json, Value};
 
-use super::{no_ports, Entry, Model, RexError, RexResult, Source, Window, TERMINAL_CREATOR};
+use super::{no_ports, Entry, Model, RexError, RexResult, Source, Window};
+use crate::catalogue::{BlockRef, Fetched};
 
 /// The size a block reports when the daemon cannot tell.
 const DEFAULT_SIZE: (u16, u16) = (80, 24);
@@ -24,20 +33,6 @@ const DEFAULT_SIZE: (u16, u16) = (80, 24);
 /// One Pohunek daemon, reached over its local socket.
 pub struct Pohunek {
     socket: PathBuf,
-}
-
-/// One session list read: the tree model and the current PTY size of each
-/// session, so a data connection can attach without changing a live PTY.
-struct Inventory {
-    sessions: Vec<pohunek_rex::model::Session>,
-    sizes: HashMap<String, (u16, u16)>,
-}
-
-/// The Pohunek session behind one Rex block.
-struct BlockRef {
-    pohunek_id: String,
-    /// The size the daemon reports for that session.
-    size: Option<(u16, u16)>,
 }
 
 impl Pohunek {
@@ -79,9 +74,8 @@ impl Pohunek {
             .map_err(fail)
     }
 
-    /// Every Pohunek session of the daemon, in the tolerant model of
-    /// `pohunek-rex`, with the PTY size the daemon reports for each one.
-    async fn inventory(&self) -> RexResult<Inventory> {
+    /// One read of the daemon's session list, as a snapshot the catalogue keeps.
+    pub async fn fetch(&self) -> RexResult<Fetched> {
         let mut client = self.connect().await?;
         let infos = client
             .call::<SessionList>(SessionListParams {
@@ -89,30 +83,29 @@ impl Pohunek {
             })
             .await
             .map_err(fail)?;
-        let mut sessions = Vec::with_capacity(infos.len());
-        let mut sizes = HashMap::with_capacity(infos.len());
+        let listed = infos.len();
+        let mut sessions = Vec::with_capacity(listed);
+        let mut sizes = HashMap::with_capacity(listed);
         for info in infos {
             let id = info.id.0.clone();
             let size = (info.cols, info.rows);
+            if size.0 > 0 && size.1 > 0 {
+                sizes.insert(id.clone(), size);
+            }
             let value = serde_json::to_value(&info).map_err(fail)?;
             let session: pohunek_rex::model::Session =
                 serde_json::from_value(value).map_err(fail)?;
-            if size.0 > 0 && size.1 > 0 {
-                sizes.insert(id, size);
-            }
             sessions.push(session);
         }
-        Ok(Inventory { sessions, sizes })
+
+        Ok(fetched_from(sessions, sizes, listed))
     }
 
-    /// The pids of the sessions the daemon reports, for the admission gate's
-    /// shared-scope check. A session that finished (`Done`) or failed
-    /// (`Failed`) has no process left in its scope, so its pid is skipped: the
-    /// daemon keeps such a session in its list, and counting its stale pid
-    /// would refuse a fresh login whose scope the kernel gave that pid a new
-    /// owner in. `Starting`, `Running` and `Stopped` all count, because each
-    /// may still hold a process in the scope. A process that is already gone is
-    /// skipped by the caller anyway.
+    /// The reporting half of the admission gate: the pids of the sessions the
+    /// daemon still holds a process for.
+    ///
+    /// Read straight from the daemon: the gate decides who may connect, and a
+    /// snapshot a moment behind must not decide that.
     pub async fn live_pids(&self) -> RexResult<Vec<u32>> {
         let mut client = self.connect().await?;
         let infos = client
@@ -128,87 +121,17 @@ impl Pohunek {
             .collect())
     }
 
-    /// The roots, which are the Rex sessions.
-    pub async fn sessions(&self) -> RexResult<Vec<Entry>> {
-        let inventory = self.inventory().await?;
-        let nodes = pohunek_rex::tree::forest(&inventory.sessions);
-        Ok(nodes
-            .iter()
-            .filter(|node| node.ancestors.is_empty())
-            .filter(|node| is_live(node.session))
-            .map(|node| Entry {
-                id: rex_session_id(&node.session.id),
-                label: label(node.session),
-            })
-            .collect())
-    }
-
-    /// One Rex session: the root and the live sessions under it.
-    pub async fn model(&self, session_id: &str) -> RexResult<Model> {
-        let uuid = pohunek_session_id(session_id)?.to_string();
-        let inventory = self.inventory().await?;
-        let pohunek_id = inventory
-            .sessions
-            .iter()
-            .find(|session| crate::ids::session_uuid(&session.id) == uuid)
-            .map(|session| session.id.clone())
-            .ok_or_else(|| {
-                RexError::new(
-                    "session_not_found",
-                    format!("no Pohunek session has the Rex id {session_id}"),
-                )
-            })?;
-        Self::model_of(&inventory.sessions, &pohunek_id)
-    }
-
-    /// One Rex session, from a session list the caller already read.
-    fn model_of(sessions: &[pohunek_rex::model::Session], pohunek_id: &str) -> RexResult<Model> {
-        let nodes = pohunek_rex::tree::forest(sessions);
-        let node = pohunek_rex::tree::node_of(&nodes, pohunek_id).ok_or_else(|| {
-            RexError::new(
-                "session_not_found",
-                format!("Pohunek has no session {pohunek_id}"),
-            )
-        })?;
-        let root_id = node.root().id.clone();
-        let mut windows = Vec::new();
-        for node in &nodes {
-            if node.root().id != root_id {
-                continue;
-            }
-            if !node.ancestors.is_empty() && !is_live(node.session) {
-                continue;
-            }
-            windows.push(Window {
-                id: format!("window:{}", crate::ids::window_uuid(&node.session.id)),
-                label: window_label(node),
-                block_id: format!("block:{}", crate::ids::block_uuid(&node.session.id)),
-                title: node.session.display_name(),
-                layer_id: format!("layer:{}", crate::ids::layer_uuid(&node.session.id)),
-            });
-        }
-        let active_window = windows
-            .first()
-            .map(|window| window.id.clone())
-            .unwrap_or_default();
-        let root = node.root();
-        Ok(Model {
-            id: rex_session_id(&root_id),
-            label: label(root),
-            active_window,
-            windows,
-        })
-    }
-
+    /// One terminal block method.
+    ///
+    /// The answers the bridge gives without reading the daemon are answered
+    /// from the snapshot's own block, so a client polling the five status
+    /// methods costs no round trip.
     pub async fn block_method(
         &self,
-        session_id: &str,
-        block_id: &str,
+        block: &BlockRef,
         method: &str,
         _args: &Value,
     ) -> RexResult<Value> {
-        let block = self.block_session(session_id, block_id).await?;
-        let pohunek_id = block.pohunek_id;
         match method {
             "title" => Ok(json!({ "title": "" })),
             "pwd" => Ok(json!({})),
@@ -230,50 +153,57 @@ impl Pohunek {
                 }))
             }
             "format" => {
-                let text = self.format(session_id, block_id).await?;
+                let text = self.format(&block.pohunek_id).await?;
                 Ok(json!({ "content": text }))
             }
             other => Err(RexError::method_not_found(&format!(
-                "{TERMINAL_CREATOR}.{other} ({pohunek_id})"
+                "{}.{other} ({})",
+                super::TERMINAL_CREATOR,
+                block.pohunek_id
             ))),
         }
     }
 
-    pub async fn own_block(
-        &self,
-        session_id: &str,
-        block_id: &str,
-        mode: &str,
-    ) -> RexResult<Value> {
-        self.block_session(session_id, block_id).await?;
-        if mode != "request" && mode != "take" && mode != "release" {
-            return Err(RexError::new(
-                "bad_request",
-                format!("unknown own_block mode {mode}"),
-            ));
-        }
-        Ok(json!({ "blocks": [{ "block_id": block_id }] }))
+    /// The size the session's PTY has now, read from the daemon.
+    ///
+    /// One filtered list, so it costs the daemon's walk and not the whole list.
+    /// It is asked once per data stream, on the data task.
+    pub async fn block_size(&self, pohunek_id: &str) -> RexResult<Option<(u16, u16)>> {
+        let mut client = self.connect().await?;
+        let infos = client
+            .call::<SessionList>(SessionListParams {
+                filters: vec![SessionListFilter::Id(pohunek_id.to_string())],
+            })
+            .await
+            .map_err(fail)?;
+        Ok(infos
+            .iter()
+            .find(|info| info.id.0 == pohunek_id)
+            .map(|info| (info.cols, info.rows))
+            .filter(|(cols, rows)| *cols > 0 && *rows > 0))
     }
 
+    /// Open the bytes of one block's data connection.
+    ///
+    /// `dimensions` is the size the PTY has now, read a moment ago, and never a
+    /// size from the snapshot: attaching resizes the PTY (`attach_snapshot`), so
+    /// a stale size here would move every client's terminal back to it. When the
+    /// size could not be read the attach carries none, and the worker keeps the
+    /// geometry it already has.
     pub async fn open_data(
         &self,
-        session_id: &str,
-        block_id: &str,
-    ) -> RexResult<(Source, Option<(u16, u16)>)> {
-        let block = self.block_session(session_id, block_id).await?;
-        let pohunek_id = block.pohunek_id;
-        // The daemon's own size, never a size some earlier Rex client asked for:
-        // attaching resizes the PTY (`attach_snapshot`), so a read-only capture
-        // must ask for what the session already has.
-        let announced = block.size;
-        let dimensions = announced
+        block: &BlockRef,
+        dimensions: Option<(u16, u16)>,
+    ) -> RexResult<Source> {
+        let dimensions = dimensions
             .map(|(cols, rows)| TerminalDimensions::new(cols.max(1), rows.max(1)))
             .transpose()
             .map_err(|error| RexError::new("bad_request", error.to_string()))?;
+        let _ = block;
         let mut client = self.connect().await?;
         let attach = client
             .call::<SessionAttach>(SessionAttachParams {
-                session_id: SessionId(pohunek_id.clone()),
+                session_id: SessionId(block.pohunek_id.clone()),
                 initial_dimensions: dimensions,
                 origin_session_id: None,
                 origin_daemon_id: None,
@@ -296,34 +226,20 @@ impl Pohunek {
                 ));
             }
         };
-        Ok((
-            Source::Pohunek {
-                stream,
-                _control: Box::new(client),
-            },
-            announced,
-        ))
-    }
-
-    /// Check that a block belongs to a session.
-    pub async fn ensure_block(&self, session_id: &str, block_id: &str) -> RexResult<()> {
-        self.block_session(session_id, block_id).await.map(|_| ())
+        Ok(Source::Pohunek {
+            stream,
+            _control: Box::new(client),
+        })
     }
 
     /// Bytes typed without a data connection go through `session.input`.
-    pub async fn write_without_stream(
-        &self,
-        session_id: &str,
-        block_id: &str,
-        data: &[u8],
-    ) -> RexResult<usize> {
-        let pohunek_id = self.block_session(session_id, block_id).await?.pohunek_id;
+    pub async fn write_without_stream(&self, block: &BlockRef, data: &[u8]) -> RexResult<usize> {
         let text = String::from_utf8_lossy(data).to_string();
         let mut client = self.connect().await?;
         client
             .call::<pohunek_client::protocol::method::SessionInput>(
                 pohunek_client::protocol::SessionInputParams {
-                    session_id: SessionId(pohunek_id),
+                    session_id: SessionId(block.pohunek_id.clone()),
                     text,
                     wait: None,
                 },
@@ -333,18 +249,11 @@ impl Pohunek {
         Ok(data.len())
     }
 
-    pub async fn resize(
-        &self,
-        session_id: &str,
-        block_id: &str,
-        cols: u16,
-        rows: u16,
-    ) -> RexResult<()> {
-        let pohunek_id = self.block_session(session_id, block_id).await?.pohunek_id;
+    pub async fn resize(&self, block: &BlockRef, cols: u16, rows: u16) -> RexResult<()> {
         let mut client = self.connect().await?;
         client
             .call::<SessionResize>(SessionResizeParams {
-                session_id: SessionId(pohunek_id),
+                session_id: SessionId(block.pohunek_id.clone()),
                 cols: cols.max(1),
                 rows: rows.max(1),
             })
@@ -353,72 +262,97 @@ impl Pohunek {
         Ok(())
     }
 
-    async fn format(&self, session_id: &str, block_id: &str) -> RexResult<String> {
-        let pohunek_id = self.block_session(session_id, block_id).await?.pohunek_id;
-        let params = SessionReadParams::new(SessionId(pohunek_id), None, Some(200), None)
-            .map_err(|error| RexError::new("bad_request", error.to_string()))?;
+    async fn format(&self, pohunek_id: &str) -> RexResult<String> {
+        let params =
+            SessionReadParams::new(SessionId(pohunek_id.to_string()), None, Some(200), None)
+                .map_err(|error| RexError::new("bad_request", error.to_string()))?;
         let mut client = self.connect().await?;
         let read = client.call::<SessionRead>(params).await.map_err(fail)?;
         Ok(read.text)
     }
+}
 
-    /// The Pohunek session behind a Rex block, after checking the IDs line up.
-    async fn block_session(&self, session_id: &str, block_id: &str) -> RexResult<BlockRef> {
-        let uuid = block_id.strip_prefix("block:").ok_or_else(|| {
-            RexError::new(
-                "bad_request",
-                format!("block id {block_id} is not a Rex block id"),
-            )
-        })?;
-        let inventory = self.inventory().await?;
-        let sessions = inventory.sessions;
-        let pohunek_id = sessions
-            .iter()
-            .find(|session| crate::ids::block_uuid(&session.id) == uuid)
-            .map(|session| session.id.clone())
-            .ok_or_else(|| RexError::new("not_found", format!("no block {block_id}")))?;
-        let model = Self::model_of(&sessions, &pohunek_id)?;
-        let session_uuid = pohunek_session_id(session_id)?;
-        if crate::ids::session_uuid(
-            pohunek_rex::tree::forest(&sessions)
-                .iter()
-                .find(|node| node.session.id == pohunek_id)
-                .map(|node| node.root().id.as_str())
-                .unwrap_or(pohunek_id.as_str()),
-        ) != session_uuid
-        {
-            return Err(RexError::new(
-                "not_found",
-                format!("block {block_id} is not in session {session_id}"),
-            ));
+/// The Rex model of one Pohunek session: the root and the live sessions under
+/// it, as windows.
+fn model_of(nodes: &[pohunek_rex::tree::Node<'_>], pohunek_id: &str) -> Model {
+    let node = pohunek_rex::tree::node_of(nodes, pohunek_id);
+    let root_id = node.map(|node| node.root().id.clone());
+    let mut windows = Vec::new();
+    for node in nodes {
+        if Some(&node.root().id) != root_id.as_ref() {
+            continue;
         }
-        if !model
-            .windows
-            .iter()
-            .any(|window| window.block_id == block_id)
-        {
-            return Err(RexError::new("not_found", format!("no block {block_id}")));
+        if !node.ancestors.is_empty() && !is_live(node.session) {
+            continue;
         }
-        Ok(BlockRef {
-            size: inventory.sizes.get(&pohunek_id).copied(),
-            pohunek_id,
-        })
+        windows.push(Window {
+            id: format!("window:{}", crate::ids::window_uuid(&node.session.id)),
+            label: window_label(node),
+            block_id: format!("block:{}", crate::ids::block_uuid(&node.session.id)),
+            title: node.session.display_name(),
+            layer_id: format!("layer:{}", crate::ids::layer_uuid(&node.session.id)),
+        });
+    }
+    let active_window = windows
+        .first()
+        .map(|window| window.id.clone())
+        .unwrap_or_default();
+    Model {
+        id: root_id.map(|id| rex_session_id(&id)).unwrap_or_default(),
+        label: node.map(|node| label(node.root())).unwrap_or_default(),
+        active_window,
+        windows,
+    }
+}
+
+/// Build the snapshot source from one read of the daemon's list.
+fn fetched_from(
+    sessions: Vec<pohunek_rex::model::Session>,
+    sizes: HashMap<String, (u16, u16)>,
+    listed: usize,
+) -> Fetched {
+    let mut listed_sessions = Vec::new();
+    let mut models = Vec::new();
+    let mut blocks = HashMap::new();
+    let nodes = pohunek_rex::tree::forest(&sessions);
+    for root in nodes.iter().filter(|node| node.ancestors.is_empty()) {
+        let session_id = rex_session_id(&root.session.id);
+        models.push(model_of(&nodes, root.session.id.as_str()));
+        // One window is one Pohunek session: the root, and every live session
+        // under it. A stopped child has no screen, so it has no block, and the
+        // bridge would have shown the same thing before.
+        for node in nodes.iter().filter(|node| {
+            node.root().id == root.session.id
+                && (node.ancestors.is_empty() || is_live(node.session))
+        }) {
+            let pohunek_id = node.session.id.clone();
+            blocks.insert(
+                format!("block:{}", crate::ids::block_uuid(&pohunek_id)),
+                BlockRef {
+                    size: sizes.get(&pohunek_id).copied(),
+                    pohunek_id,
+                    session_id: session_id.clone(),
+                },
+            );
+        }
+        if is_live(root.session) {
+            listed_sessions.push(Entry {
+                id: session_id,
+                label: label(root.session),
+            });
+        }
+    }
+    Fetched {
+        sessions: listed_sessions,
+        models,
+        blocks,
+        listed,
     }
 }
 
 /// A Pohunek session id as a Rex session id.
 pub fn rex_session_id(pohunek_id: &str) -> String {
     format!("session:{}", crate::ids::session_uuid(pohunek_id))
-}
-
-/// The Pohunek id a Rex session id names.
-fn pohunek_session_id(session_id: &str) -> RexResult<&str> {
-    session_id.strip_prefix("session:").ok_or_else(|| {
-        RexError::new(
-            "bad_request",
-            format!("session id {session_id} is not a Rex session id"),
-        )
-    })
 }
 
 /// The label of a Rex session: the owner's name and the short id.
@@ -466,5 +400,120 @@ mod tests {
         assert!(!is_finished(SessionState::Starting));
         assert!(!is_finished(SessionState::Running));
         assert!(!is_finished(SessionState::Stopped));
+    }
+
+    fn session(id: &str, state: &str, spawned_by: Option<&str>) -> pohunek_rex::model::Session {
+        let mut value = serde_json::json!({
+            "id": id,
+            "agent": "codex",
+            "name": id,
+            "state": state,
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z",
+        });
+        if let Some(parent) = spawned_by {
+            value["spawned_by"] = serde_json::json!({ "session_id": parent });
+        }
+        serde_json::from_value(value).expect("a session")
+    }
+
+    /// A daemon read becomes the snapshot the bridge answers from: the live
+    /// roots are listed, every root is modelled, and each window's block points
+    /// at the Pohunek session with the size the daemon reported.
+    #[test]
+    fn a_read_becomes_the_sessions_and_the_blocks() {
+        let live = "s-live";
+        let child = "s-child";
+        let stopped_child = "s-child-stopped";
+        let stopped = "s-stopped";
+        let sizes = HashMap::from([
+            (live.to_string(), (120u16, 40u16)),
+            (child.to_string(), (100, 30)),
+            (stopped.to_string(), (80, 24)),
+        ]);
+        let fetched = fetched_from(
+            vec![
+                session(live, "running", None),
+                session(child, "running", Some(live)),
+                session(stopped_child, "stopped", Some(live)),
+                session(stopped, "stopped", None),
+            ],
+            sizes,
+            4,
+        );
+
+        assert_eq!(fetched.listed, 4);
+        let listed: Vec<&str> = fetched
+            .sessions
+            .iter()
+            .map(|entry| entry.id.as_str())
+            .collect();
+        assert_eq!(
+            listed,
+            vec![rex_session_id(live).as_str()],
+            "only a live root is listed"
+        );
+
+        let live_session = rex_session_id(live);
+        let live_block = format!("block:{}", crate::ids::block_uuid(live));
+        let child_block = format!("block:{}", crate::ids::block_uuid(child));
+        let stopped_block = format!("block:{}", crate::ids::block_uuid(stopped));
+        let hidden_block = format!("block:{}", crate::ids::block_uuid(stopped_child));
+
+        let model = fetched
+            .models
+            .iter()
+            .find(|model| model.id == live_session)
+            .expect("the live root is modelled");
+        let windows: Vec<&str> = model
+            .windows
+            .iter()
+            .map(|window| window.block_id.as_str())
+            .collect();
+        assert_eq!(
+            windows,
+            vec![live_block.as_str(), child_block.as_str()],
+            "a live child is a window and a stopped one is not"
+        );
+
+        let block = fetched.blocks.get(&live_block).expect("the root block");
+        assert_eq!(block.pohunek_id, live);
+        assert_eq!(block.session_id, live_session);
+        assert_eq!(block.size, Some((120, 40)));
+        let block = fetched.blocks.get(&child_block).expect("the child block");
+        assert_eq!(
+            block.pohunek_id, child,
+            "a window carries the Pohunek session it is"
+        );
+        assert_eq!(block.session_id, live_session, "under the root's session");
+        assert!(
+            !fetched.blocks.contains_key(&hidden_block),
+            "a stopped child has no block"
+        );
+
+        // A stopped root is not listed, but its block stays: a client that holds
+        // the window can still read and attach to it.
+        assert!(
+            fetched
+                .models
+                .iter()
+                .any(|model| model.id == rex_session_id(stopped)),
+            "a stopped root is modelled"
+        );
+        let block = fetched
+            .blocks
+            .get(&stopped_block)
+            .expect("the stopped root's block");
+        assert_eq!(block.pohunek_id, stopped);
+        assert_eq!(block.size, Some((80, 24)));
+    }
+
+    /// A size the daemon does not report stays `None`, so a client is shown the
+    /// default instead of a made-up one.
+    #[test]
+    fn a_block_without_a_reported_size_has_none() {
+        let fetched = fetched_from(vec![session("s-one", "running", None)], HashMap::new(), 1);
+        let block = fetched.blocks.values().next().expect("one block");
+        assert_eq!(block.size, None);
     }
 }
