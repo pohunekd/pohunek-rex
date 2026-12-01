@@ -253,16 +253,25 @@ impl Fake {
         }
     }
 
-    pub fn open_data(&self, block_id: &str) -> RexResult<(Source, Option<(u16, u16)>)> {
+    /// The size the fake PTY has now, the way a daemon reports its own.
+    pub fn block_size(&self, block_id: &str) -> Option<(u16, u16)> {
+        let _ = block_id;
+        Some(*self.size.lock().expect("fake size"))
+    }
+
+    /// An attach: the geometry it carries becomes the PTY's, and an attach that
+    /// carries none leaves the PTY alone, exactly as `session.attach` documents.
+    pub fn open_data(&self, block_id: &str, dimensions: Option<(u16, u16)>) -> RexResult<Source> {
         #[cfg(test)]
         self.note("open_data");
         let _ = block_id;
-        Ok((
-            Source::Script {
-                text: self.screen.clone(),
-            },
-            Some(*self.size.lock().expect("fake size")),
-        ))
+        let mut size = self.size.lock().expect("fake size");
+        if let Some(dimensions) = dimensions {
+            *size = (dimensions.0.max(1), dimensions.1.max(1));
+        }
+        Ok(Source::Script {
+            text: self.screen.clone(),
+        })
     }
 
     pub fn write_without_stream(&self, block_id: &str, data: &[u8]) -> RexResult<usize> {

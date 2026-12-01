@@ -1828,15 +1828,18 @@ async fn data_connection(
         return;
     }
 
-    // Every attach uses the size the daemon reports for the session, so opening
-    // a stream to read a block never resizes the live PTY. A Rex client's own
-    // resize goes through `session.resize`, which changes that same size.
+    // The attach carries the size the block has right now, read from the daemon
+    // on this data task and never from the snapshot: attaching resizes the PTY,
+    // and the snapshot can be a refresh behind a resize, so a remembered size
+    // here would move every client's terminal back to it. When the size cannot
+    // be read the attach carries none and the worker keeps its geometry; the
+    // snapshot's size is then only what this stream draws with.
     //
-    // The stamp is taken before the size is read: a resize applied while this
-    // call is in flight gets a newer stamp, so the check after the slot is
-    // bound sees it and corrects the message this stream opens with. Rex.app
-    // does resize while its stream opens (two of those in the owner's log are
-    // 26 and 57 ms before the same block's `data.welcome`).
+    // The stamp is taken before the stream opens: a resize applied while this
+    // call is in flight gets a newer stamp, so the check after the slot is bound
+    // sees it and corrects the message this stream opens with. Rex.app does
+    // resize while its stream opens (two of those in the owner's log are 26 and
+    // 57 ms before the same block's `data.welcome`).
     let size_stamp = inner.size_stamp();
     let (source, announced) = match inner
         .backend
@@ -2780,15 +2783,16 @@ async fn refresh_loop(inner: Arc<Inner>) {
         if !wait.is_zero() {
             tokio::time::sleep(wait).await;
         }
-        match inner.backend.refresh().await {
+        let attempt = inner.backend.refresh().await;
+        let note = refresh_note(&mut failing, attempt.is_err());
+        if note == RefreshNote::Recovered {
+            tracing::warn!(
+                event = "catalogue.refreshed_again",
+                "the session list reads again"
+            );
+        }
+        match attempt {
             Ok(refreshed) => {
-                if failing {
-                    failing = false;
-                    tracing::warn!(
-                        event = "catalogue.refreshed_again",
-                        "the session list reads again"
-                    );
-                }
                 let Some(refreshed) = refreshed else {
                     continue;
                 };
@@ -2808,25 +2812,57 @@ async fn refresh_loop(inner: Arc<Inner>) {
                 // fill the log with the same line. The snapshot stays as it is
                 // and every write still goes to the daemon, so an old snapshot
                 // can only show an old name or size for a while.
-                if failing {
-                    tracing::debug!(
-                        event = "catalogue.refresh_failed",
-                        code = error.code,
-                        message = %error.message,
-                        "still failing"
-                    );
-                } else {
-                    failing = true;
+                if note == RefreshNote::Warned {
                     tracing::warn!(
                         event = "catalogue.refresh_failed",
                         code = error.code,
                         message = %error.message,
                         "kept the snapshot"
                     );
+                } else {
+                    tracing::debug!(
+                        event = "catalogue.refresh_failed",
+                        code = error.code,
+                        message = %error.message,
+                        "still failing"
+                    );
                 }
                 continue;
             }
         }
+    }
+}
+
+/// What the refresh loop has to say about one attempt.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum RefreshNote {
+    /// The first failure after a read that worked: the one warning.
+    Warned,
+    /// A failure while it is already failing: debug, not another warning.
+    StillFailing,
+    /// A read that worked after a failure: the one warning that says so.
+    Recovered,
+    /// A read that worked and nothing changed: nothing to say.
+    Read,
+}
+
+/// One warn per transition, and never one per attempt.
+///
+/// A daemon that stays away must not fill the log with the same line, and a
+/// bridge that comes back must be visible. `failing` carries the state between
+/// attempts.
+fn refresh_note(failing: &mut bool, failed: bool) -> RefreshNote {
+    match (failed, *failing) {
+        (true, false) => {
+            *failing = true;
+            RefreshNote::Warned
+        }
+        (true, true) => RefreshNote::StillFailing,
+        (false, true) => {
+            *failing = false;
+            RefreshNote::Recovered
+        }
+        (false, false) => RefreshNote::Read,
     }
 }
 
@@ -4324,6 +4360,88 @@ mod tests {
         .await
         .expect("a block method does not wait for a read")
         .expect("the method is served");
+    }
+
+    /// A resize that the snapshot has not seen yet is not undone by the next
+    /// stream: the attach asks the source for the size the PTY has now, and the
+    /// stream announces that size.
+    #[tokio::test]
+    async fn a_stream_opened_after_a_resize_keeps_the_new_size() {
+        let inner = test_inner();
+        let session_id = inner.backend.sessions().await.expect("sessions")[0]
+            .id
+            .clone();
+        let block_id = inner
+            .backend
+            .model(&session_id)
+            .await
+            .expect("model")
+            .windows[0]
+            .block_id
+            .clone();
+        // The bridge has read the list, so the snapshot says 80x24.
+        inner.backend.refresh().await.expect("the first read");
+        let before = inner
+            .backend
+            .catalogue()
+            .current()
+            .expect("a snapshot")
+            .block(&session_id, &block_id)
+            .expect("the block")
+            .size;
+        assert_eq!(before, Some((80, 24)), "the snapshot still says 80x24");
+
+        // Rex.app resizes, and then opens its stream before the next refresh.
+        inner
+            .backend
+            .resize(&session_id, &block_id, 100, 30)
+            .await
+            .expect("resize");
+        let (_, announced) = inner
+            .backend
+            .open_data(&session_id, &block_id)
+            .await
+            .expect("the stream opens");
+
+        assert_eq!(
+            announced,
+            Some((100, 30)),
+            "the stream announces the size the PTY has now, not the snapshot's"
+        );
+        let pty = inner
+            .backend
+            .fake_source()
+            .expect("the fake source")
+            .block_size(&block_id);
+        assert_eq!(
+            pty,
+            Some((100, 30)),
+            "the attach did not push the live PTY back to the snapshot's size"
+        );
+    }
+
+    /// One warn per transition, not one per attempt.
+    #[test]
+    fn a_failing_refresh_warns_once_and_says_when_it_reads_again() {
+        let mut failing = false;
+        assert_eq!(refresh_note(&mut failing, false), RefreshNote::Read);
+        assert_eq!(
+            refresh_note(&mut failing, true),
+            RefreshNote::Warned,
+            "the first failure is the one warning"
+        );
+        assert_eq!(
+            refresh_note(&mut failing, true),
+            RefreshNote::StillFailing,
+            "a failure while it is failing is debug, not another warning"
+        );
+        assert_eq!(
+            refresh_note(&mut failing, false),
+            RefreshNote::Recovered,
+            "the read that works again says so once"
+        );
+        assert_eq!(refresh_note(&mut failing, false), RefreshNote::Read);
+        assert!(!failing, "the state went back to reading");
     }
 
     /// A session that appears reaches the clients after one refresh, and the

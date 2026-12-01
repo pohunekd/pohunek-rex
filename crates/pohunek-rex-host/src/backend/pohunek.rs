@@ -5,18 +5,21 @@
 //! `crates/pohunek-rex`'s `tree.rs`, reused as a path dependency. Each window
 //! holds one block, and the block's data connection is a raw Pohunek attach.
 //!
-//! Nothing here reads the session list: [`Pohunek::fetch`] is the one read, and
-//! the catalogue keeps it. A block method answers its constant answer from what
-//! the snapshot already says, and every call that must reach the daemon takes
-//! the Pohunek id the snapshot gave.
+//! Nothing here reads the session list on a request: [`Pohunek::fetch`] is the
+//! one read, and the catalogue keeps it. A block method answers its constant
+//! answer from what the snapshot already says, and every call that must reach the
+//! daemon takes the Pohunek id the snapshot gave. The one filtered list is
+//! [`Pohunek::block_size`], which asks for a single session's PTY size when a
+//! data stream opens, on the data task: a size from the snapshot could be a
+//! refresh behind a resize, and an attach that carries it moves the PTY back.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use pohunek_client::protocol::method::{SessionAttach, SessionList, SessionRead, SessionResize};
 use pohunek_client::protocol::{
-    SessionAttachParams, SessionId, SessionListParams, SessionReadParams, SessionResizeParams,
-    SessionState, TerminalDimensions,
+    SessionAttachParams, SessionId, SessionListFilter, SessionListParams, SessionReadParams,
+    SessionResizeParams, SessionState, TerminalDimensions,
 };
 use pohunek_client::{attach_raw_local_with_options, Client, ClientOptions, OriginSource};
 use serde_json::{json, Value};
@@ -161,16 +164,42 @@ impl Pohunek {
         }
     }
 
+    /// The size the session's PTY has now, read from the daemon.
+    ///
+    /// One filtered list, so it costs the daemon's walk and not the whole list.
+    /// It is asked once per data stream, on the data task.
+    pub async fn block_size(&self, pohunek_id: &str) -> RexResult<Option<(u16, u16)>> {
+        let mut client = self.connect().await?;
+        let infos = client
+            .call::<SessionList>(SessionListParams {
+                filters: vec![SessionListFilter::Id(pohunek_id.to_string())],
+            })
+            .await
+            .map_err(fail)?;
+        Ok(infos
+            .iter()
+            .find(|info| info.id.0 == pohunek_id)
+            .map(|info| (info.cols, info.rows))
+            .filter(|(cols, rows)| *cols > 0 && *rows > 0))
+    }
+
     /// Open the bytes of one block's data connection.
-    pub async fn open_data(&self, block: &BlockRef) -> RexResult<(Source, Option<(u16, u16)>)> {
-        // The daemon's own size, never a size some earlier Rex client asked for:
-        // attaching resizes the PTY (`attach_snapshot`), so a read-only capture
-        // must ask for what the session already has.
-        let announced = block.size;
-        let dimensions = announced
+    ///
+    /// `dimensions` is the size the PTY has now, read a moment ago, and never a
+    /// size from the snapshot: attaching resizes the PTY (`attach_snapshot`), so
+    /// a stale size here would move every client's terminal back to it. When the
+    /// size could not be read the attach carries none, and the worker keeps the
+    /// geometry it already has.
+    pub async fn open_data(
+        &self,
+        block: &BlockRef,
+        dimensions: Option<(u16, u16)>,
+    ) -> RexResult<Source> {
+        let dimensions = dimensions
             .map(|(cols, rows)| TerminalDimensions::new(cols.max(1), rows.max(1)))
             .transpose()
             .map_err(|error| RexError::new("bad_request", error.to_string()))?;
+        let _ = block;
         let mut client = self.connect().await?;
         let attach = client
             .call::<SessionAttach>(SessionAttachParams {
@@ -197,13 +226,10 @@ impl Pohunek {
                 ));
             }
         };
-        Ok((
-            Source::Pohunek {
-                stream,
-                _control: Box::new(client),
-            },
-            announced,
-        ))
+        Ok(Source::Pohunek {
+            stream,
+            _control: Box::new(client),
+        })
     }
 
     /// Bytes typed without a data connection go through `session.input`.

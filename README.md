@@ -290,7 +290,17 @@ The Rex terminal stream carries the host's `resize` message right after the
 snapshot and another each time the size changes. That second message is what
 moves a Rex.app grid: a client that never receives one keeps drawing the size it
 opened the stream with, so the terminal stays narrow while the PTY itself is
-resized. The bridge therefore announces every applied resize on every data
+resized.
+
+The size a stream opens with is read from the daemon when the stream opens, on
+that stream's own task, not from the catalogue: attaching to a Pohunek session
+resizes its PTY to the geometry the attach carries, so a size remembered from the
+last refresh would move the terminal back every time a client opened a stream
+after a resize. Rex.app does resize while its stream opens, and the owner's log
+has two of those 26 and 57 ms before the same block's `data.welcome`. When the
+daemon cannot be asked, the attach carries no geometry at all and the worker
+keeps the size it has; the catalogue's size is then only what the new stream
+draws with, and the next `resize` corrects it. The bridge therefore announces every applied resize on every data
 stream of the block, placed between complete escape sequences and between
 complete UTF-8 characters, so it cannot land inside a program's own sequence or
 split a character.

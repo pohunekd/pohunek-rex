@@ -66,6 +66,70 @@ pub fn no_ports() -> Value {
     serde_json::json!({ "status": "unsupported", "ports": [], "processes": [] })
 }
 
+/// A terminal geometry: columns and rows.
+pub type Size = (u16, u16);
+
+/// The dimensions an attach carries, and the size the stream announces.
+pub type AttachGeometry = (Option<Size>, Option<Size>);
+
+/// The geometry an attach carries, and the size the stream announces.
+///
+/// A source that knows the size right now passes it, and the attach carries
+/// exactly that, so it cannot undo a resize the catalogue has not seen yet. A
+/// source that cannot read it passes nothing, and the attach carries no
+/// dimensions: the worker keeps its own geometry, because a snapshot size would
+/// push the live PTY back to it. The announced size is what the client draws
+/// with, so it falls back to the snapshot and a stream always announces one.
+pub fn attach_geometry(live: Option<Size>, snapshot: Option<Size>) -> AttachGeometry {
+    match live {
+        Some(size) => (Some(size), Some(size)),
+        None => (None, snapshot),
+    }
+}
+
+#[cfg(test)]
+mod attach_geometry_tests {
+    use super::attach_geometry;
+
+    /// The size read now is the one the attach carries, so opening a stream
+    /// cannot undo a resize the snapshot has not seen yet.
+    #[test]
+    fn the_attach_carries_the_size_the_block_has_now() {
+        let (dimensions, announced) = attach_geometry(Some((100, 30)), Some((80, 24)));
+        assert_eq!(
+            dimensions,
+            Some((100, 30)),
+            "the attach carries the live size, not the snapshot's"
+        );
+        assert_eq!(
+            announced,
+            Some((100, 30)),
+            "the stream draws what the PTY has"
+        );
+    }
+
+    /// A size that could not be read never becomes an attach dimension: the
+    /// worker keeps its own geometry instead of being pushed back to the
+    /// snapshot's size.
+    #[test]
+    fn a_size_that_could_not_be_read_is_never_an_attach_dimension() {
+        let (dimensions, announced) = attach_geometry(None, Some((80, 24)));
+        assert_eq!(
+            dimensions, None,
+            "no dimensions means the worker keeps its geometry"
+        );
+        assert_eq!(
+            announced,
+            Some((80, 24)),
+            "the stream still announces something to draw with"
+        );
+
+        let (dimensions, announced) = attach_geometry(None, None);
+        assert_eq!(dimensions, None);
+        assert_eq!(announced, None, "the bridge falls back to its default");
+    }
+}
+
 /// A failure the bridge reports the way the Rex host protocol reports one.
 #[derive(Debug, Clone)]
 pub struct RexError {
@@ -281,15 +345,48 @@ impl Backend {
     /// The second value is the size the stream should announce: the one the
     /// backend reads from its own source, or `None` when it has none (then the
     /// client is told the default size without the source changing).
+    /// Open a stream and say what size the block has now.
+    ///
+    /// This runs on the data task, not on the request lane, so the size it hands
+    /// to the attach is read from the source at that moment. The snapshot can be
+    /// a refresh behind a resize, and an attach that carries a stale size resizes
+    /// the live PTY back to it: Rex.app resizes while its stream opens, and the
+    /// owner's log has two of those 26 and 57 ms before the same block's
+    /// `data.welcome`.
     pub async fn open_data(
         &self,
         session_id: &str,
         block_id: &str,
     ) -> RexResult<(Source, Option<(u16, u16)>)> {
         let block = self.block_ref(session_id, block_id).await?;
+        let live = self.live_block_size(&block, block_id).await;
+        let (dimensions, announced) = attach_geometry(live, block.size);
+        let source = match &self.kind {
+            Kind::Fake(fake) => fake.open_data(block_id, dimensions)?,
+            Kind::Pohunek(pohunek) => pohunek.open_data(&block, dimensions).await?,
+        };
+        Ok((source, announced))
+    }
+
+    /// The size the block has right now, as the source tells it.
+    ///
+    /// `None` when the source cannot say, which is not an error: the attach then
+    /// carries no dimensions at all instead of a size from the snapshot.
+    async fn live_block_size(&self, block: &BlockRef, block_id: &str) -> Option<Size> {
         match &self.kind {
-            Kind::Fake(fake) => fake.open_data(block_id),
-            Kind::Pohunek(pohunek) => pohunek.open_data(&block).await,
+            Kind::Fake(fake) => fake.block_size(block_id),
+            Kind::Pohunek(pohunek) => match pohunek.block_size(&block.pohunek_id).await {
+                Ok(size) => size,
+                Err(error) => {
+                    tracing::info!(
+                        event = "data.size_unread",
+                        code = error.code,
+                        message = %error.message,
+                        "the attach carries no dimensions"
+                    );
+                    None
+                }
+            },
         }
     }
 
