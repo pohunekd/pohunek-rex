@@ -249,6 +249,48 @@ directory, the snapshot, a reach of the Pohunek daemon, the API revision
 the admission preconditions (`libsystemd.so.0` loadable, the allowlist non-empty
 and canonical). It exits non-zero when any check fails.
 
+Three of the checks are about the running service, because an installed
+deployment and a running one are not the same thing:
+
+- `unit` reads the unit systemd actually uses (`systemctl --user show
+  --property FragmentPath`) and requires its `ExecStart` to run `serve
+  --config <the config being checked>`. A unit that runs another binary or
+  another config fails, and so does a unit systemd has never seen, with the
+  `systemctl --user link` command that fixes it.
+- `service` reads `UnitFileState` and `ActiveState`. `active` (or still
+  `activating`) is `ok`; a unit that was never enabled is `ok` with the
+  `enable --now` command, because `doctor` runs during the install before the
+  owner enables it; a unit that is enabled but not running is a `fail`, with the
+  `restart` and `journalctl` commands.
+- `fresh` compares the socket's mtime with the mtime of the binary the unit
+  names. The socket is created when the bridge starts, so a socket older than
+  the installed binary means the service is a previous build: that is the usual
+  upgrade mistake, and it fails with the `restart` command. A socket that does
+  not exist yet is not this check's business.
+
+### Upgrade it
+
+The unit runs the binary at a fixed path and reads a config that `install`
+already wrote, so an upgrade is the binary and a restart. Nothing else changes:
+not the config, not the snapshot, not the recorded API revision, not the unit.
+
+```sh
+cd <the checkout>
+git fetch origin
+git switch main
+git pull --ff-only origin main
+cargo build --locked --release -p pohunek-rex-host
+install -m 0755 target/release/pohunek-rex-host ~/.local/bin/pohunek-rex-host
+systemctl --user restart pohunek-rex-host.service
+target/release/pohunek-rex-host doctor --config ~/.config/pohunek-rex-host/config.toml
+```
+
+`doctor` has to be all `ok`; `fresh` is the check that says whether the restart
+happened. Close and reopen the Pohunek window in Rex.app afterwards: the app
+opens its own data stream per window, and the old stream belonged to the old
+binary. The bridge never writes into the systemd directory, so the unit stays
+where `install` wrote it and only the owner links and enables it.
+
 ### Rex.app host entry
 
 On the Mac, add the bridge as a Rex host through the CLI the app bundles:
