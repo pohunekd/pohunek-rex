@@ -29,7 +29,7 @@ use hyper_util::rt::TokioIo;
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 use tokio_tungstenite::tungstenite::Message;
@@ -85,6 +85,12 @@ pub struct Inner {
     /// number and filtered by block, so a resize reaches every stream that
     /// shows the block.
     resizes: Mutex<ResizeSlots>,
+    /// The size each block was last resized to by this bridge, with a stamp, so
+    /// a stream that opened while a resize was in flight can see that its
+    /// opening message is already out of date.
+    sizes: Mutex<HashMap<String, (u16, u16, u64)>>,
+    /// The next stamp for `sizes`.
+    size_stamp: AtomicU64,
     connections: AtomicU64,
     subscribers: Mutex<Vec<mpsc::Sender<Value>>>,
     /// The revision of the tree, shared by `session.view` and the
@@ -169,7 +175,13 @@ struct ResizeSlot {
     /// The channel nonce of that stream, so the message is recognisable as the
     /// bridge's and not as something a program printed.
     nonce: u64,
-    sender: mpsc::Sender<Vec<u8>>,
+    /// The size that stream still has to draw, if it is behind.
+    ///
+    /// A `watch` channel and not a queue: a stream that has not written the
+    /// previous message yet gets the newest size in its place, so a fast drag
+    /// never leaves it drawing a size that is two steps old, and a slow stream
+    /// never drops the newest size the way a full queue does.
+    sender: watch::Sender<Option<Vec<u8>>>,
 }
 
 /// Where a new terminal size goes: every open data connection that shows the
@@ -184,7 +196,13 @@ struct ResizeSlots {
 }
 
 impl ResizeSlots {
-    fn bind(&mut self, connection: u64, block_id: &str, nonce: u64, sender: mpsc::Sender<Vec<u8>>) {
+    fn bind(
+        &mut self,
+        connection: u64,
+        block_id: &str,
+        nonce: u64,
+        sender: watch::Sender<Option<Vec<u8>>>,
+    ) {
         self.slots.insert(
             connection,
             ResizeSlot {
@@ -197,15 +215,6 @@ impl ResizeSlots {
 
     fn release(&mut self, connection: u64) {
         self.slots.remove(&connection);
-    }
-
-    /// The streams that show the block, with the bytes to announce to each.
-    fn messages(&self, block_id: &str, columns: u16, rows: u16) -> Vec<(u64, Vec<u8>)> {
-        self.slots
-            .iter()
-            .filter(|(_, slot)| slot.block_id == block_id)
-            .map(|(connection, slot)| (*connection, resize_apc(slot.nonce, columns, rows)))
-            .collect()
     }
 }
 
@@ -248,7 +257,7 @@ impl Inner {
         connection: u64,
         block_id: &str,
         nonce: u64,
-        sender: mpsc::Sender<Vec<u8>>,
+        sender: watch::Sender<Option<Vec<u8>>>,
     ) {
         self.resizes
             .lock()
@@ -267,32 +276,52 @@ impl Inner {
     /// snapshot and another each time the size changes. Without the second
     /// kind a client keeps drawing the grid it opened with, which is what made
     /// Rex.app show a narrow terminal that never followed its window.
+    ///
+    /// The size is also remembered for the block, with a stamp, so a stream
+    /// that was opening its data connection at that moment can tell that it
+    /// announced a size that is already out of date and ask for the newer one.
     fn announce_resize(&self, block_id: &str, columns: u16, rows: u16) -> usize {
-        let slots = self.resizes.lock().expect("resizes");
-        let messages = slots.messages(block_id, columns, rows);
         let mut sent = 0;
-        for (connection, bytes) in messages {
-            match slots
+        self.remember_size(block_id, columns, rows);
+        {
+            let slots = self.resizes.lock().expect("resizes");
+            for slot in slots
                 .slots
-                .get(&connection)
-                .map(|slot| slot.sender.try_send(bytes))
+                .values()
+                .filter(|slot| slot.block_id == block_id)
             {
-                Some(Ok(())) => sent += 1,
-                // A connection that is behind keeps its old size until it
-                // catches up; the next resize or the client's own request
-                // brings it back in line.
-                Some(Err(_)) => {
-                    tracing::debug!(
-                        event = "block.resize_undelivered",
-                        block_id,
-                        connection,
-                        "the data stream is behind"
-                    );
-                }
-                None => {}
+                // Never fails: the newest size replaces one the stream has not
+                // written yet, and a stream that is gone only loses a message
+                // it could not receive anyway.
+                slot.sender
+                    .send_replace(Some(resize_apc(slot.nonce, columns, rows)));
+                sent += 1;
             }
         }
         sent
+    }
+
+    /// The stamp to compare a size read from the backend against.
+    fn size_stamp(&self) -> u64 {
+        self.size_stamp.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    fn remember_size(&self, block_id: &str, columns: u16, rows: u16) {
+        let stamp = self.size_stamp();
+        self.sizes
+            .lock()
+            .expect("sizes")
+            .insert(block_id.to_string(), (columns, rows, stamp));
+    }
+
+    /// The size a block was resized to after `stamp`, if there was one.
+    fn size_since(&self, block_id: &str, stamp: u64) -> Option<(u16, u16)> {
+        self.sizes
+            .lock()
+            .expect("sizes")
+            .get(block_id)
+            .filter(|(_, _, at)| *at > stamp)
+            .map(|(columns, rows, _)| (*columns, *rows))
     }
 
     /// Mint a ticket, dropping the expired ones first so an unused
@@ -373,6 +402,8 @@ pub async fn run(options: Options) -> Result<()> {
         tickets: Mutex::new(HashMap::new()),
         inputs: Mutex::new(InputSlots::default()),
         resizes: Mutex::new(ResizeSlots::default()),
+        sizes: Mutex::new(HashMap::new()),
+        size_stamp: AtomicU64::new(0),
         connections: AtomicU64::new(0),
         subscribers: Mutex::new(Vec::new()),
         revision: Mutex::new(revision),
@@ -1353,10 +1384,10 @@ async fn block_method(
                 .resize(session_id, block_id, columns, rows)
                 .await?;
             // The Rex terminal stream carries a resize message right after the
-            // snapshot and another each time the size changes. The client that
-            // asked already moved its own grid, but every other stream of the
-            // block (and this one after a reconnect) needs the message too, or
-            // it keeps drawing the size it opened with.
+            // snapshot and another each time the size changes. A client does
+            // not move its own grid from its own request: it draws what the
+            // stream tells it, so this message is what makes the window that
+            // asked, and every other stream of the block, follow the PTY.
             let announced = inner.announce_resize(block_id, columns, rows);
             tracing::info!(
                 event = "block.resize",
@@ -1707,6 +1738,13 @@ async fn data_connection(
     // Every attach uses the size the daemon reports for the session, so opening
     // a stream to read a block never resizes the live PTY. A Rex client's own
     // resize goes through `session.resize`, which changes that same size.
+    //
+    // The stamp is taken before the size is read: a resize applied while this
+    // call is in flight gets a newer stamp, so the check after the slot is
+    // bound sees it and corrects the message this stream opens with. Rex.app
+    // does resize while its stream opens (two of those in the owner's log are
+    // 26 and 57 ms before the same block's `data.welcome`).
+    let size_stamp = inner.size_stamp();
     let (source, announced) = match inner
         .backend
         .open_data(&ticket.session_id, &ticket.block_id)
@@ -1774,12 +1812,32 @@ async fn data_connection(
     // Every data stream of a block hears about a new size: the PTY is shared,
     // so a resize one Rex client asks for moves the grid of all of them.
     let connection = inner.next_connection();
-    let (resize_tx, mut resize_rx) = mpsc::channel::<Vec<u8>>(8);
+    let (resize_tx, mut resize_rx) = watch::channel::<Option<Vec<u8>>>(None);
     inner.bind_resize(connection, &ticket.block_id, nonce, resize_tx);
     // The parser state of the bytes forwarded so far, so a resize message is
-    // only inserted between complete escape sequences.
+    // only inserted between complete escape sequences and characters.
     let mut vt = SequenceState::new();
-    let mut pending: Vec<Vec<u8>> = Vec::new();
+    // The one size this stream still has to draw, if any. One slot and not a
+    // queue: the newest size replaces an older one, so a fast drag leaves the
+    // stream with the size that is true now instead of a backlog.
+    let mut pending: Option<PendingResize> = None;
+    // A resize that landed while this stream was opening: the size it just
+    // announced is already out of date, and the announcer had no slot to reach.
+    if let Some(size) = inner.size_since(&ticket.block_id, size_stamp) {
+        if size != (cols, rows) {
+            tracing::info!(
+                event = "data.catch_up",
+                block_id = %ticket.block_id,
+                columns = size.0,
+                rows = size.1,
+                "a resize landed while the stream was opening"
+            );
+            pending = Some(PendingResize::new(resize_apc(nonce, size.0, size.1)));
+            if !flush_resizes(&mut sink, &mut vt, &mut pending).await {
+                return;
+            }
+        }
+    }
 
     match source {
         Source::Script { text } => {
@@ -1794,10 +1852,15 @@ async fn data_connection(
                         Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
                         Some(Ok(_)) => {}
                     },
-                    resize = resize_rx.recv() => {
-                        let Some(bytes) = resize else { break };
-                        pending.push(bytes);
-                        if !flush_resizes(&mut sink, &vt, &mut pending).await {
+                    received = resize_rx.changed() => {
+                        if received.is_err() { break }
+                        take_resize(&mut resize_rx, &mut pending);
+                        if !flush_resizes(&mut sink, &mut vt, &mut pending).await {
+                            break;
+                        }
+                    }
+                    _ = hold_deadline(&pending) => {
+                        if !flush_resizes(&mut sink, &mut vt, &mut pending).await {
                             break;
                         }
                     }
@@ -1820,7 +1883,11 @@ async fn data_connection(
                                 break;
                             }
                             Ok(count) => {
-                                if !flush_resizes(&mut sink, &vt, &mut pending).await {
+                                // A message that was due before this chunk goes
+                                // first, then the chunk, and then whatever the
+                                // chunk itself made due: a chunk that ends a
+                                // sequence is the moment a held resize can go.
+                                if !flush_resizes(&mut sink, &mut vt, &mut pending).await {
                                     break;
                                 }
                                 let chunk = &buffer[..count];
@@ -1828,6 +1895,9 @@ async fn data_connection(
                                     break;
                                 }
                                 vt.feed(chunk);
+                                if !flush_resizes(&mut sink, &mut vt, &mut pending).await {
+                                    break;
+                                }
                             }
                             Err(error) => {
                                 tracing::info!(event = "data.stream_error", block_id = %ticket.block_id, error = %error);
@@ -1843,10 +1913,18 @@ async fn data_connection(
                         }
                         tracing::info!(event = "data.input", block_id = %ticket.block_id, bytes = count, "typed");
                     }
-                    resize = resize_rx.recv() => {
-                        let Some(bytes) = resize else { break };
-                        pending.push(bytes);
-                        if !flush_resizes(&mut sink, &vt, &mut pending).await {
+                    received = resize_rx.changed() => {
+                        if received.is_err() { break }
+                        take_resize(&mut resize_rx, &mut pending);
+                        if !flush_resizes(&mut sink, &mut vt, &mut pending).await {
+                            break;
+                        }
+                    }
+                    _ = hold_deadline(&pending) => {
+                        // The stream sat inside a sequence for the whole bound:
+                        // cancel it and announce the size, so the grid does not
+                        // stay stale until the program writes again.
+                        if !flush_resizes(&mut sink, &mut vt, &mut pending).await {
                             break;
                         }
                     }
@@ -1865,23 +1943,86 @@ async fn data_connection(
     inner.release_resize(connection);
 }
 
-/// Send the resize messages that are due, when no escape sequence is open.
+/// One size a stream still has to draw, and since when it has been due.
+struct PendingResize {
+    bytes: Vec<u8>,
+    since: Instant,
+}
+
+impl PendingResize {
+    fn new(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes,
+            since: Instant::now(),
+        }
+    }
+}
+
+/// Take the newest size the announcer left for this stream, if any.
+fn take_resize(rx: &mut watch::Receiver<Option<Vec<u8>>>, pending: &mut Option<PendingResize>) {
+    // The newest size wins: an older one that never went out is simply
+    // replaced, it can only name a size the terminal no longer has.
+    if let Some(bytes) = rx.borrow_and_update().clone() {
+        *pending = Some(PendingResize::new(bytes));
+    }
+}
+
+/// When a held message gives up waiting for the stream to come back to ground.
 ///
-/// Returns `false` when the client is gone. A message that has to wait stays
-/// in `pending` and goes out before the next chunk that ends in ground, which
-/// is what keeps the bridge's own escape sequences out of a program's own.
-async fn flush_resizes<S>(sink: &mut S, vt: &SequenceState, pending: &mut Vec<Vec<u8>>) -> bool
+/// The sleep is only selected while something is pending, so an idle stream
+/// wakes for nothing.
+async fn hold_deadline(pending: &Option<PendingResize>) {
+    match pending {
+        Some(pending) => {
+            // A few milliseconds past the bound, so the timer cannot fire on
+            // the wrong side of it and leave the loop waiting again.
+            let deadline = pending.since + crate::stream::HOLD_LIMIT + Duration::from_millis(5);
+            tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await
+        }
+        None => std::future::pending().await,
+    }
+}
+
+/// Send the message that is due, if it may go now.
+///
+/// Returns `false` when the client is gone. The decision itself is
+/// [`crate::stream::insertion`]: between sequences and characters the message
+/// goes out, inside one it waits, and a stream that sat inside one past the
+/// bound has that sequence cancelled with CAN first so the message is not held
+/// for as long as the program stays quiet.
+async fn flush_resizes<S>(
+    sink: &mut S,
+    vt: &mut SequenceState,
+    pending: &mut Option<PendingResize>,
+) -> bool
 where
     S: SinkExt<Message> + Unpin,
     <S as futures_util::Sink<Message>>::Error: std::fmt::Display,
 {
-    if !vt.is_ground() || pending.is_empty() {
+    let Some(due) = pending.as_ref() else {
         return true;
-    }
-    for bytes in pending.drain(..) {
-        if sink.send(Message::Binary(bytes.into())).await.is_err() {
-            return false;
+    };
+    let bytes = match crate::stream::insertion(vt.is_ground(), due.since.elapsed()) {
+        crate::stream::Insertion::Send => due.bytes.clone(),
+        crate::stream::Insertion::Wait => return true,
+        crate::stream::Insertion::SendAfterAbort => {
+            tracing::info!(
+                event = "data.resize_abort",
+                held_ms = due.since.elapsed().as_millis() as u64,
+                "a sequence stayed open, so it is cancelled before the resize"
+            );
+            let mut bytes = vec![crate::stream::CANCEL];
+            bytes.extend_from_slice(&due.bytes);
+            // The terminal drops the open sequence at CAN and reads what comes
+            // next as between sequences, so the tracker starts again from there
+            // too instead of staying a sequence behind for good.
+            *vt = SequenceState::new();
+            bytes
         }
+    };
+    *pending = None;
+    if sink.send(Message::Binary(bytes.into())).await.is_err() {
+        return false;
     }
     true
 }
@@ -2376,6 +2517,8 @@ mod tests {
     use super::*;
     use crate::backend::Window;
 
+    use futures_util::Sink;
+
     fn scratch() -> PathBuf {
         let path = std::env::temp_dir().join(format!(
             "pohunek-rex-host-revision-{}-{}",
@@ -2581,6 +2724,8 @@ mod tests {
             tickets: Mutex::new(HashMap::new()),
             inputs: Mutex::new(InputSlots::default()),
             resizes: Mutex::new(ResizeSlots::default()),
+            sizes: Mutex::new(HashMap::new()),
+            size_stamp: AtomicU64::new(0),
             connections: AtomicU64::new(0),
             subscribers: Mutex::new(Vec::new()),
             revision: Mutex::new(0),
@@ -2622,9 +2767,9 @@ mod tests {
             .windows[0]
             .block_id
             .clone();
-        let (first, first_rx) = mpsc::channel::<Vec<u8>>(8);
-        let (second, second_rx) = mpsc::channel::<Vec<u8>>(8);
-        let (elsewhere, mut elsewhere_rx) = mpsc::channel::<Vec<u8>>(8);
+        let (first, mut first_rx) = watch::channel::<Option<Vec<u8>>>(None);
+        let (second, mut second_rx) = watch::channel::<Option<Vec<u8>>>(None);
+        let (elsewhere, elsewhere_rx) = watch::channel::<Option<Vec<u8>>>(None);
         inner.bind_resize(1, &block_id, 7, first);
         inner.bind_resize(2, &block_id, 9, second);
         inner.bind_resize(3, "block:somewhere-else", 11, elsewhere);
@@ -2645,8 +2790,11 @@ mod tests {
         .expect("a resize is served");
         assert_eq!(response, json!({}));
 
-        for (mut rx, nonce) in [(first_rx, 7_u64), (second_rx, 9_u64)] {
-            let bytes = rx.try_recv().expect("the resize is announced");
+        for (rx, nonce) in [(&mut first_rx, 7_u64), (&mut second_rx, 9_u64)] {
+            let bytes = rx
+                .borrow_and_update()
+                .clone()
+                .expect("the resize is announced");
             let text = String::from_utf8(bytes).expect("the message is text");
             assert!(
                 text.starts_with(&format!("\u{1b}_rex1;{nonce};")),
@@ -2661,7 +2809,7 @@ mod tests {
             );
         }
         assert!(
-            elsewhere_rx.try_recv().is_err(),
+            elsewhere_rx.borrow().is_none(),
             "a stream of another block hears nothing"
         );
 
@@ -2680,6 +2828,140 @@ mod tests {
         .expect("size is served");
         assert_eq!(size["columns"], json!(111));
         assert_eq!(size["rows"], json!(41));
+    }
+
+    /// The size a stream opens with can already be out of date: a resize that
+    /// lands between the backend read and the binding of the announcer reaches
+    /// no slot. The stamp is what tells that stream to correct itself, and it
+    /// must only answer for a resize that came after the read.
+    #[test]
+    fn a_size_that_lands_while_a_stream_opens_is_visible_to_it() {
+        let inner = test_inner();
+        assert_eq!(
+            inner.size_since("block:one", inner.size_stamp()),
+            None,
+            "a block that was never resized has nothing to correct"
+        );
+
+        let stamp = inner.size_stamp();
+        inner.remember_size("block:one", 111, 41);
+        assert_eq!(
+            inner.size_since("block:one", stamp),
+            Some((111, 41)),
+            "the resize landed after the read, so the opening size is stale"
+        );
+
+        let after = inner.size_stamp();
+        inner.remember_size("block:one", 100, 30);
+        assert_eq!(
+            inner.size_since("block:one", after),
+            Some((100, 30)),
+            "the newest size wins"
+        );
+        assert_eq!(
+            inner.size_since("block:other", stamp),
+            None,
+            "a stream is corrected only by its own block's size"
+        );
+    }
+
+    /// A sink that keeps the frames the bridge writes, so a test can read them.
+    struct Collect {
+        frames: Vec<Vec<u8>>,
+    }
+
+    impl Collect {
+        fn new() -> Self {
+            Self { frames: Vec::new() }
+        }
+
+        fn texts(&self) -> Vec<String> {
+            self.frames
+                .iter()
+                .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+                .collect()
+        }
+    }
+
+    impl Sink<Message> for Collect {
+        type Error = std::io::Error;
+
+        fn poll_ready(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn start_send(
+            mut self: std::pin::Pin<&mut Self>,
+            item: Message,
+        ) -> Result<(), Self::Error> {
+            if let Message::Binary(bytes) = item {
+                self.frames.push(bytes.to_vec());
+            }
+            Ok(())
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// A resize that is due while a sequence is open waits, goes out as soon as
+    /// the stream is back between sequences, and does not wait forever when
+    /// the program stops writing in the middle of one.
+    #[tokio::test]
+    async fn a_deferred_resize_goes_out_when_the_stream_is_back_at_ground() {
+        let apc = resize_apc(7, 111, 41);
+        let mut sink = Collect::new();
+        let mut vt = SequenceState::new();
+
+        // The stream is inside a CSI that the program is still writing.
+        vt.feed(b"\x1b[1;");
+        let mut pending = Some(PendingResize::new(apc.clone()));
+        assert!(flush_resizes(&mut sink, &mut vt, &mut pending).await);
+        assert!(sink.frames.is_empty(), "nothing may go inside the CSI");
+        assert!(pending.is_some(), "the message is kept, not dropped");
+
+        // The chunk that ends the sequence: the flush after it must send.
+        vt.feed(b"41H");
+        assert!(flush_resizes(&mut sink, &mut vt, &mut pending).await);
+        assert_eq!(sink.texts(), vec![String::from_utf8_lossy(&apc)]);
+        assert!(pending.is_none(), "a sent message is not sent twice");
+
+        // A stream that stops inside a sequence gives up the bound, not the
+        // message: the sequence is cancelled first.
+        let mut sink = Collect::new();
+        let mut vt = SequenceState::new();
+        vt.feed(b"\x1b]0;title");
+        let mut stale = Some(PendingResize::new(apc.clone()));
+        stale.as_mut().expect("pending").since = Instant::now() - crate::stream::HOLD_LIMIT;
+        assert!(flush_resizes(&mut sink, &mut vt, &mut stale).await);
+        let frames = sink.frames.clone();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(
+            frames[0][0],
+            crate::stream::CANCEL,
+            "CAN ends the open sequence before the message"
+        );
+        assert_eq!(&frames[0][1..], apc.as_slice(), "then the message itself");
+        assert!(stale.is_none(), "the message has gone out");
+        assert!(
+            vt.is_ground(),
+            "the tracker starts again where the terminal is after CAN, or it \
+             would stay a sequence behind for the rest of the stream"
+        );
     }
 
     /// The size a client asks for is parsed strictly: a missing, zero or

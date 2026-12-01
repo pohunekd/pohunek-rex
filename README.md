@@ -289,8 +289,19 @@ snapshot and another each time the size changes. That second message is what
 moves a Rex.app grid: a client that never receives one keeps drawing the size it
 opened the stream with, so the terminal stays narrow while the PTY itself is
 resized. The bridge therefore announces every applied resize on every data
-stream of the block, placed between complete escape sequences so it cannot land
-inside a program's own sequence.
+stream of the block, placed between complete escape sequences and between
+complete UTF-8 characters, so it cannot land inside a program's own sequence or
+split a character.
+
+A message that is due while a sequence is open waits for the next bytes that end
+it, which is usually the same chunk. If the program stops writing in the middle
+of a sequence, the message is not held forever: after one second the bridge
+cancels that sequence with CAN, the byte that ends one without a final byte, and
+sends the size, so the grid does not stay stale while the program is quiet. A
+stream that opens while a resize is in flight corrects itself right away: the
+bridge remembers the last size it applied to each block, with a stamp, so a
+stream that announced a size from before the resize learns about the newer one
+and draws it.
 
 A Pohunek PTY has one size, shared by every client attached to it, exactly as it
 is for two `pohunek attach` clients: the last `resize` wins and
