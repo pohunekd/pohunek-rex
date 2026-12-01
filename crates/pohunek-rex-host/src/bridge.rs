@@ -4554,6 +4554,42 @@ mod tests {
         refresher.abort();
     }
 
+    /// A change that is not in the session list - a block's size, which is what
+    /// a client sizes its stream to - still names the session that owns it.
+    #[tokio::test(start_paused = true)]
+    async fn a_block_size_change_names_its_session() {
+        let inner = test_inner();
+        let source = inner.backend.fake_source().expect("the fake source");
+        inner.backend.refresh().await.expect("the first read");
+        let (sender, mut receiver) = mpsc::channel(16);
+        inner.subscribers.lock().expect("subscribers").push(sender);
+        let refresher = tokio::spawn(refresh_loop(inner.clone()));
+
+        source.set_size(120, 40);
+        inner.backend.catalogue().wake();
+
+        let event = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+            .await
+            .expect("the size change reaches the client")
+            .expect("the channel is open");
+        assert_eq!(
+            event["payload"]["session_id"].as_str(),
+            Some(
+                inner
+                    .backend
+                    .fake_source()
+                    .expect("the fake source")
+                    .session_id()
+            ),
+            "the session whose block changed"
+        );
+        assert!(
+            receiver.try_recv().is_err(),
+            "the change names one session, not the tree"
+        );
+        refresher.abort();
+    }
+
     /// A read that found the same tree tells nobody: the client redraws on the
     /// events that mean something, not on every refresh tick.
     #[tokio::test(start_paused = true)]

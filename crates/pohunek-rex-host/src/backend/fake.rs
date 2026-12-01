@@ -124,6 +124,14 @@ impl Fake {
         self.added.lock().expect("fake added").push((model, block));
     }
 
+    /// Move the fake PTY's size, the way a program behind it does for a resize:
+    /// the next read reports it, so a test can watch a change that is only a
+    /// block's.
+    #[cfg(test)]
+    pub fn set_size(&self, columns: u16, rows: u16) {
+        *self.size.lock().expect("fake size") = (columns, rows);
+    }
+
     /// Rename a session a test added, so a test can watch what the bridge does
     /// when a session changes without the tree growing.
     #[cfg(test)]
@@ -139,6 +147,12 @@ impl Fake {
     #[cfg(test)]
     pub fn clear_calls(&self) {
         self.calls.lock().expect("fake calls").clear();
+    }
+
+    /// The one session this fake always lists, so a test can name it.
+    #[cfg(test)]
+    pub fn session_id(&self) -> &str {
+        &self.session_id
     }
 
     pub fn sessions(&self) -> Vec<Entry> {
