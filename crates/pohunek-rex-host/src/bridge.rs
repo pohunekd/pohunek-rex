@@ -37,7 +37,7 @@ use tokio_tungstenite::WebSocketStream;
 
 use crate::admission::{self, Gate, Refusal, ScopeId};
 use crate::backend::pohunek::Pohunek;
-use crate::backend::{fake, Backend, Model, RexError, RexResult, Source, TERMINAL_CREATOR};
+use crate::backend::{fake, Backend, Model, RexError, RexResult, Source, Window, TERMINAL_CREATOR};
 use crate::ghostsnap::Snapshot;
 use crate::help;
 use crate::keys;
@@ -768,7 +768,6 @@ fn is_refused_method(method: &str) -> bool {
         "block.close",
         "client.action",
         "client.inspect",
-        "client.key",
         "client.list",
         "client.perform",
         "client.reply",
@@ -860,15 +859,14 @@ fn refusal(method: &str) -> RexError {
             "This host cannot create sessions, windows or blocks. Create the Pohunek session on ".to_string()
                 + "Linux with `pohunek session new`; it shows up here as its own window."
         }
-        // Typing does not come through here: a Rex terminal block handles its
-        // own keys, and the bridge handles them as `block.event`. These four are
-        // the key-binding and action path a Rex server's Lua scripts own, and the
-        // bridge has no scripts.
-        "client.key" | "client.action" | "client.perform" | "client.reply" => {
-            "This bridge has no key bindings: `client.key` is the path a Rex server's Lua "
-                .to_string()
-                + "scripts own, and this host serves the session without them. Type with "
-                + "`block.event`; everything a keyboard sends is encoded there."
+        // The action path a Rex server's Lua scripts own: the bridge has no
+        // scripts and no configuration file, so it can run no action. A key is
+        // not refused here: it arrives as `client.key` and is typed into the
+        // block, because no binding can exist to take it first.
+        "client.action" | "client.perform" | "client.reply" => {
+            "This bridge has no key bindings and no actions: it runs no scripts and has no ".to_string()
+                + "configuration file of its own. A key typed here comes in through `client.key` "
+                + "and goes straight to the block, which is what this host can do with a key."
         }
         _ => format!(
             "{method} is refused by the bridge admission policy: this host serves a Pohunek \
@@ -1317,6 +1315,9 @@ async fn handle_request(
             Ok(json!({ "revision": current_revision(inner) }))
         }
         "block.event" => block_event(inner, conn, payload).await,
+        // The path a Rex client types on: a key first meets the key bindings, and
+        // this bridge has none, so it goes straight to the block.
+        "client.key" => client_key(inner, conn, payload).await,
         "block.method" => {
             let session_id = string_field(payload, "session_id")?.to_string();
             let block_id = string_field(payload, "block_id")?.to_string();
@@ -2364,13 +2365,114 @@ fn whoami(conn: &Conn) -> Value {
     }
 }
 
+/// The key a client typed, on the path that gives key bindings the first chance
+/// at it.
+///
+/// A Rex client sends every keystroke here and not as a block event, because a
+/// key binding in the configuration file or in a client's scripts may take the
+/// key first, while a block event goes straight to the block and never meets
+/// them. This bridge has neither a configuration file nor scripts, so no binding
+/// can exist and every key goes on to the block. That is what the protocol says
+/// happens when nothing takes a key, and the answer says so with `handled` false:
+/// no function took it, the block received it.
+///
+/// The `key` object is the same seven fields a `key` block event carries, and it
+/// goes through the same parser and encoder, so a key types the same bytes
+/// whichever path it arrives on. `prefix` names the keys of a sequence that ends
+/// with this one; with nothing bound to a sequence the earlier keys have nowhere
+/// to go, and only the last one reaches the block.
+async fn client_key(inner: &Arc<Inner>, conn: &mut Conn, payload: &Value) -> RexResult<Value> {
+    let session_id = string_field(payload, "session_id")?.to_string();
+    // The key object can carry the text a key typed, so only the names of its
+    // fields are logged, never a value.
+    let fields = payload
+        .get("key")
+        .and_then(Value::as_object)
+        .map(|key| {
+            let mut names = key.keys().cloned().collect::<Vec<String>>();
+            names.sort();
+            names
+        })
+        .unwrap_or_default();
+    let prefix = key_sequence_length(payload)?;
+    tracing::debug!(
+        event = "client.key",
+        session_id,
+        key_fields = ?fields,
+        prefix,
+        "typed key"
+    );
+    require_attach(conn, &session_id)?;
+    let block_id = match payload.get("block_id").and_then(Value::as_str) {
+        Some(block_id) => block_id.to_string(),
+        None => {
+            let model = inner.backend.model(&session_id).await?;
+            match focused_block(&model, conn.active_window.as_deref()) {
+                Some(window) => window.block_id.clone(),
+                // The protocol's own answer for a session with nothing focused:
+                // the key goes nowhere and the call still succeeds.
+                None => {
+                    tracing::debug!(event = "client.key", session_id, "no block to type into");
+                    return Ok(json!({ "handled": false }));
+                }
+            }
+        }
+    };
+    let key = payload.get("key").cloned().unwrap_or_else(|| json!({}));
+    let event =
+        keys::KeyEvent::parse(&key).map_err(|message| RexError::new("bad_request", message))?;
+    inner.backend.ensure_block(&session_id, &block_id).await?;
+    let target = input_target(inner, conn, &block_id)?;
+    let bytes = keys::encode(&event, &target.modes);
+    target.write(&block_id, &bytes).await?;
+    Ok(json!({ "handled": false }))
+}
+
+/// How many keys a client says it pressed before this one.
+///
+/// Only the shape is checked. With no key bindings a sequence can never match,
+/// so nothing can route on it, and the protocol forwards only the last key of a
+/// sequence to the block.
+fn key_sequence_length(payload: &Value) -> RexResult<usize> {
+    match payload.get("prefix") {
+        None | Some(Value::Null) => Ok(0),
+        Some(Value::Array(keys)) => {
+            if keys.iter().all(Value::is_string) {
+                Ok(keys.len())
+            } else {
+                Err(RexError::new(
+                    "bad_request",
+                    "every key in a prefix has to be a key name",
+                ))
+            }
+        }
+        Some(_) => Err(RexError::new(
+            "bad_request",
+            "the prefix of a key has to be a list of key names",
+        )),
+    }
+}
+
+/// The block a key goes to when the client names none: the block of the window
+/// this client made active, else the session's own active window, else nothing.
+fn focused_block<'a>(model: &'a Model, active_window: Option<&str>) -> Option<&'a Window> {
+    active_window
+        .and_then(|id| model.windows.iter().find(|window| window.id == id))
+        .or_else(|| {
+            model
+                .windows
+                .iter()
+                .find(|window| window.id == model.active_window)
+        })
+}
+
 /// `block.event`: input events for a block.
 ///
-/// Only `focus` is answered, as a no-op: it is the client telling the block
-/// that the person moved to it or away from it, and the bridge keeps no focus
-/// of its own. Every other kind is key, paste, mouse or wheel input, which the
-/// bridge cannot turn into terminal bytes, so it is refused with the same
-/// message as `client.key` instead of being silently dropped.
+/// `focus` is answered as a no-op: it is the client telling the block that the
+/// person moved to it or away from it, and the bridge keeps no focus of its own.
+/// The other kinds are the input a keyboard or a pointer produces: a key, a
+/// paste, a mouse report or a wheel report, each encoded into the bytes a program
+/// reads and written into the client's own data stream.
 async fn block_event(inner: &Arc<Inner>, conn: &mut Conn, payload: &Value) -> RexResult<Value> {
     let session_id = string_field(payload, "session_id")?.to_string();
     let block_id = string_field(payload, "block_id")?.to_string();
@@ -2786,7 +2888,6 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::Window;
 
     use futures_util::Sink;
     use std::pin::Pin;
@@ -2852,7 +2953,6 @@ mod tests {
             "client.action",
             "client.perform",
             "client.reply",
-            "client.key",
             "server.config_reload",
             "server.stop",
             "hosts.put",
@@ -2876,6 +2976,9 @@ mod tests {
             "server.status",
             "server.whoami",
             "hosts.list",
+            // The path a Rex client types on: served, because a key binding
+            // would have had the first chance and this bridge has none.
+            "client.key",
             "client.keymap",
             "session.list",
             "session.bootstrap",
@@ -3674,16 +3777,23 @@ mod tests {
         );
         let tab = refusal("session.new_window");
         assert!(tab.message.contains("cannot create"), "{}", tab.message);
-        let key = refusal("client.key");
+        // Typing is served now: a key goes through the binding path and straight
+        // into the block, so the refusal is about actions and not about keys.
         assert!(
-            key.message.contains("no key bindings") && key.message.contains("block.event"),
-            "the refusal has to say that typing goes through block.event: {}",
-            key.message
+            !is_refused_method("client.key"),
+            "a key is typed into the block, not refused"
+        );
+        let action = refusal("client.action");
+        assert!(
+            action.message.contains("no key bindings")
+                && action.message.contains("straight to the block"),
+            "the refusal has to say what a key does here: {}",
+            action.message
         );
         assert!(
-            !key.message.contains("cannot turn Rex key"),
-            "this bridge does turn key events into input now: {}",
-            key.message
+            !action.message.contains("Type with `block.event`"),
+            "a client types through the binding path, not through a block event: {}",
+            action.message
         );
         let other = refusal("hosts.put");
         assert!(other.message.contains("hosts.put"), "{}", other.message);
@@ -3693,6 +3803,450 @@ mod tests {
                 .contains("refused by the bridge admission policy"),
             "{}",
             other.message
+        );
+    }
+
+    /// The block a key without a block id goes to.
+    ///
+    /// The window this client made active wins, even when the session's own
+    /// active window is another one; a client that focused nothing types into
+    /// the session's active window; and a session with no window at all has
+    /// nowhere for a key to go, which the protocol answers with `handled` false
+    /// instead of an error.
+    #[test]
+    fn a_key_without_a_block_goes_to_the_active_window() {
+        let model = Model {
+            id: "session:test".to_string(),
+            label: "test".to_string(),
+            active_window: "window:one".to_string(),
+            windows: vec![
+                Window {
+                    id: "window:one".to_string(),
+                    label: "one".to_string(),
+                    block_id: "block:one".to_string(),
+                    title: "one".to_string(),
+                    layer_id: "layer:one".to_string(),
+                },
+                Window {
+                    id: "window:two".to_string(),
+                    label: "two".to_string(),
+                    block_id: "block:two".to_string(),
+                    title: "two".to_string(),
+                    layer_id: "layer:two".to_string(),
+                },
+            ],
+        };
+        assert_eq!(
+            focused_block(&model, Some("window:two")).map(|window| window.block_id.as_str()),
+            Some("block:two"),
+            "the window this client made active wins"
+        );
+        assert_eq!(
+            focused_block(&model, None).map(|window| window.block_id.as_str()),
+            Some("block:one"),
+            "a client that focused nothing types into the session's active window"
+        );
+        assert_eq!(
+            focused_block(&model, Some("window:gone")).map(|window| window.id.as_str()),
+            Some("window:one"),
+            "a window the session no longer has falls back to its active one"
+        );
+
+        let empty = Model {
+            windows: Vec::new(),
+            ..model
+        };
+        assert!(
+            focused_block(&empty, None).is_none(),
+            "a session with no window has nowhere for a key to go"
+        );
+    }
+
+    /// The bytes a client types arrive on the binding path.
+    ///
+    /// Rex.app sends every keystroke as `client.key`, because a key binding may
+    /// take the key first. This bridge has no bindings, so the key goes straight
+    /// to the block and the answer says no function took it.
+    #[tokio::test]
+    async fn a_typed_key_reaches_the_block_through_the_binding_path() {
+        let inner = test_inner();
+        let session_id = inner.backend.sessions().await.expect("sessions")[0]
+            .id
+            .clone();
+        let block_id = inner
+            .backend
+            .model(&session_id)
+            .await
+            .expect("model")
+            .windows[0]
+            .block_id
+            .clone();
+        let mut conn = test_conn(&session_id);
+        let (input, mut input_rx) = mpsc::channel::<Vec<u8>>(8);
+        let modes = Arc::new(Mutex::new(TerminalModes::default()));
+        inner.bind_input(&conn.client_id, 1, &block_id, input, Arc::clone(&modes));
+
+        let typed = |name: &str, mods: &str, text: &str, unshifted: i64| {
+            json!({
+                "session_id": session_id,
+                "block_id": block_id,
+                "key": {
+                    "key": name,
+                    "mods": mods,
+                    "consumed_mods": "",
+                    "text": text,
+                    "unshifted_codepoint": unshifted,
+                    "composing": false,
+                    "action": "press",
+                },
+            })
+        };
+
+        for (payload, expected) in [
+            (typed("key_a", "", "a", 97), b"a".to_vec()),
+            (typed("key_c", "ctrl", "", 99), vec![0x03]),
+            (typed("enter", "", "\r", 13), b"\r".to_vec()),
+            (typed("arrow_up", "", "", 0), b"\x1b[A".to_vec()),
+        ] {
+            let answer = handle_request(&inner, &mut conn, "client.key", &payload)
+                .await
+                .expect("a typed key is served");
+            assert_eq!(
+                answer,
+                json!({ "handled": false }),
+                "no function took the key, the block received it"
+            );
+            assert_eq!(
+                input_rx.recv().await.expect("the key reached the stream"),
+                expected
+            );
+        }
+
+        // The program's own application cursor keys change what the same key
+        // types, which is why the modes are read from the stream it will travel
+        // on.
+        modes.lock().expect("modes").feed(b"\x1b[?1h");
+        handle_request(
+            &inner,
+            &mut conn,
+            "client.key",
+            &typed("arrow_up", "", "", 0),
+        )
+        .await
+        .expect("a typed key is served");
+        assert_eq!(
+            input_rx.recv().await.expect("the key reached the stream"),
+            b"\x1bOA".to_vec(),
+            "an arrow key under application cursor keys is the ESC O form"
+        );
+    }
+
+    /// A key types the same bytes whether it comes on the binding path or as a
+    /// block event: one parser, one encoder, one stream.
+    #[tokio::test]
+    async fn a_key_types_the_same_bytes_on_both_paths() {
+        let inner = test_inner();
+        let session_id = inner.backend.sessions().await.expect("sessions")[0]
+            .id
+            .clone();
+        let block_id = inner
+            .backend
+            .model(&session_id)
+            .await
+            .expect("model")
+            .windows[0]
+            .block_id
+            .clone();
+        let mut conn = test_conn(&session_id);
+        let (input, mut input_rx) = mpsc::channel::<Vec<u8>>(8);
+        inner.bind_input(
+            &conn.client_id,
+            1,
+            &block_id,
+            input,
+            Arc::new(Mutex::new(TerminalModes::default())),
+        );
+
+        let key = json!({
+            "key": "key_a",
+            "mods": "alt",
+            "consumed_mods": "",
+            "text": "a",
+            "unshifted_codepoint": 97,
+            "composing": false,
+            "action": "press",
+        });
+
+        handle_request(
+            &inner,
+            &mut conn,
+            "block.event",
+            &json!({
+                "session_id": session_id,
+                "block_id": block_id,
+                "event": { "type": "key", "payload": key.clone() },
+            }),
+        )
+        .await
+        .expect("a key block event is served");
+        let from_event = input_rx.recv().await.expect("the key reached the stream");
+
+        handle_request(
+            &inner,
+            &mut conn,
+            "client.key",
+            &json!({ "session_id": session_id, "block_id": block_id, "key": key }),
+        )
+        .await
+        .expect("a typed key is served");
+        let from_binding = input_rx.recv().await.expect("the key reached the stream");
+
+        assert_eq!(from_event, b"\x1ba".to_vec());
+        assert_eq!(
+            from_binding, from_event,
+            "both paths have to type the same bytes"
+        );
+    }
+
+    /// A key that is still part of a composition is not a keystroke yet.
+    ///
+    /// A real Rex terminal block received nothing for a composing key, on either
+    /// path, so a dead key or an input method preedit cannot type half a
+    /// character.
+    #[tokio::test]
+    async fn a_composing_key_writes_nothing() {
+        let inner = test_inner();
+        let session_id = inner.backend.sessions().await.expect("sessions")[0]
+            .id
+            .clone();
+        let block_id = inner
+            .backend
+            .model(&session_id)
+            .await
+            .expect("model")
+            .windows[0]
+            .block_id
+            .clone();
+        let mut conn = test_conn(&session_id);
+        let (input, mut input_rx) = mpsc::channel::<Vec<u8>>(8);
+        inner.bind_input(
+            &conn.client_id,
+            1,
+            &block_id,
+            input,
+            Arc::new(Mutex::new(TerminalModes::default())),
+        );
+        let key = json!({
+            "key": "key_e",
+            "mods": "",
+            "consumed_mods": "",
+            "text": "e",
+            "unshifted_codepoint": 101,
+            "composing": true,
+            "action": "press",
+        });
+
+        let answer = handle_request(
+            &inner,
+            &mut conn,
+            "client.key",
+            &json!({ "session_id": session_id, "block_id": block_id, "key": key.clone() }),
+        )
+        .await
+        .expect("a composing key is served");
+        assert_eq!(answer, json!({ "handled": false }));
+        assert!(
+            input_rx.try_recv().is_err(),
+            "a composing key must not type anything"
+        );
+
+        handle_request(
+            &inner,
+            &mut conn,
+            "block.event",
+            &json!({
+                "session_id": session_id,
+                "block_id": block_id,
+                "event": { "type": "key", "payload": key },
+            }),
+        )
+        .await
+        .expect("a composing key block event is served");
+        assert!(
+            input_rx.try_recv().is_err(),
+            "a composing key is not a keystroke on either path"
+        );
+    }
+
+    /// Only the last key of a sequence reaches the block.
+    ///
+    /// `prefix` names the keys pressed before this one. With nothing bound to a
+    /// sequence they have nowhere to go, and the protocol forwards only the last
+    /// key; the shape of the field is still checked.
+    #[tokio::test]
+    async fn only_the_last_key_of_a_sequence_reaches_the_block() {
+        let inner = test_inner();
+        let session_id = inner.backend.sessions().await.expect("sessions")[0]
+            .id
+            .clone();
+        let block_id = inner
+            .backend
+            .model(&session_id)
+            .await
+            .expect("model")
+            .windows[0]
+            .block_id
+            .clone();
+        let mut conn = test_conn(&session_id);
+        let (input, mut input_rx) = mpsc::channel::<Vec<u8>>(8);
+        inner.bind_input(
+            &conn.client_id,
+            1,
+            &block_id,
+            input,
+            Arc::new(Mutex::new(TerminalModes::default())),
+        );
+        let key = json!({
+            "key": "key_x",
+            "mods": "",
+            "consumed_mods": "",
+            "text": "x",
+            "unshifted_codepoint": 120,
+            "composing": false,
+            "action": "press",
+        });
+
+        let answer = handle_request(
+            &inner,
+            &mut conn,
+            "client.key",
+            &json!({
+                "session_id": session_id,
+                "block_id": block_id,
+                "key": key,
+                "prefix": ["ctrl+b"],
+            }),
+        )
+        .await
+        .expect("a sequence is served");
+        assert_eq!(answer, json!({ "handled": false }));
+        assert_eq!(
+            input_rx
+                .recv()
+                .await
+                .expect("the last key reached the stream"),
+            b"x".to_vec(),
+            "the keys of the prefix have nowhere to go"
+        );
+        assert!(
+            input_rx.try_recv().is_err(),
+            "a prefix must not type anything of its own"
+        );
+
+        for prefix in [json!(7), json!(["ctrl+b", 7]), json!({ "key": "a" })] {
+            let refused = handle_request(
+                &inner,
+                &mut conn,
+                "client.key",
+                &json!({
+                    "session_id": session_id,
+                    "block_id": block_id,
+                    "key": key,
+                    "prefix": prefix,
+                }),
+            )
+            .await
+            .expect_err("a prefix that is not a list of key names is refused");
+            assert_eq!(refused.code, "bad_request", "{}", refused.message);
+        }
+        assert!(
+            input_rx.try_recv().is_err(),
+            "a refused sequence must not type anything"
+        );
+    }
+
+    /// A key that names no block goes to the block of the window this client
+    /// made active, and a key without a stream is refused the way a key event
+    /// is, with the same message.
+    #[tokio::test]
+    async fn a_typed_key_needs_a_block_and_a_stream() {
+        let inner = test_inner();
+        let session_id = inner.backend.sessions().await.expect("sessions")[0]
+            .id
+            .clone();
+        let block_id = inner
+            .backend
+            .model(&session_id)
+            .await
+            .expect("model")
+            .windows[0]
+            .block_id
+            .clone();
+        let mut conn = test_conn(&session_id);
+        let key = json!({
+            "key": "key_a",
+            "mods": "",
+            "consumed_mods": "",
+            "text": "a",
+            "unshifted_codepoint": 97,
+            "composing": false,
+            "action": "press",
+        });
+
+        // No block in the request: the session's own active block receives it.
+        let (input, mut input_rx) = mpsc::channel::<Vec<u8>>(8);
+        let modes = Arc::new(Mutex::new(TerminalModes::default()));
+        inner.bind_input(&conn.client_id, 1, &block_id, input, Arc::clone(&modes));
+        handle_request(
+            &inner,
+            &mut conn,
+            "client.key",
+            &json!({ "session_id": session_id, "key": key.clone() }),
+        )
+        .await
+        .expect("a key without a block goes to the active block");
+        assert_eq!(
+            input_rx.recv().await.expect("the key reached the stream"),
+            b"a".to_vec()
+        );
+
+        // A malformed key is a bad request, and the message carries no value
+        // the client sent.
+        let refused = handle_request(
+            &inner,
+            &mut conn,
+            "client.key",
+            &json!({
+                "session_id": session_id,
+                "block_id": block_id,
+                "key": { "key": "key_a", "mods": "hpyer" },
+            }),
+        )
+        .await
+        .expect_err("a malformed key is refused");
+        assert_eq!(refused.code, "bad_request", "{}", refused.message);
+        assert!(
+            !refused.message.contains("hpyer"),
+            "the refusal must not repeat the client's value: {}",
+            refused.message
+        );
+
+        // The stream ends and the next key is refused, with the message that
+        // says how to get one.
+        inner.release_input(&conn.client_id, &block_id, 1);
+        let refused = handle_request(
+            &inner,
+            &mut conn,
+            "client.key",
+            &json!({ "session_id": session_id, "block_id": block_id, "key": key }),
+        )
+        .await
+        .expect_err("typing needs a stream");
+        assert_eq!(refused.code, "conflict");
+        assert!(
+            refused.message.contains("data.connect"),
+            "{}",
+            refused.message
         );
     }
 

@@ -279,7 +279,7 @@ that says what to do instead, because Rex.app shows it.
 | `block.event` `focus` | A no-op. |
 | `block.event` `key`, `paste` | Served: the event is encoded into the bytes a terminal writes and goes into the session through this client's own data stream, which typing needs (a `session.input` write would append a carriage return and submit the line). Cursor and function keys follow the program's own modes (application cursor keys), a paste is bracketed when the program asked for it and always has its control characters removed, and a released key writes nothing. |
 | `block.event` `mouse`, `wheel` | Served only while the program asks for mouse reporting (`ESC [ ? 1000 h` and friends); otherwise the click is the client's own selection and nothing is written. SGR, urxvt and the three-byte encoding are followed; only a vertical wheel is encoded. |
-| `client.key` | Refused: it is the key-binding path, which the Lua scripts of a Rex server own, and the bridge has no scripts. Rex.app types through `block.event`. |
+| `client.key` | Served: it is the path a Rex client types on, because a key binding may take the key first. The bridge has no scripts and no configuration file, so no binding exists and every key goes straight to the block, encoded exactly as a `key` event of `block.event` would be, and answered with `handled: false`. A key that is still part of a composition (a dead key or an input method preedit) writes nothing, and only the last key of a sequence reaches the block. |
 | `session.focus_window`, `session.focus_block` | Answered locally: the bridge keeps no focus of its own, so it remembers the window for that client's `session.view` and returns the session's revision. |
 | `server.status`, `server.whoami`, `server.version`, `hosts.list`, `block_creator.list`, `client.keymap` | Served from the bridge's own state: the bootstrap status object, the admitted peer, this build, an empty host list with its hash, one terminal creator, an empty keymap. |
 | `session.new_split`, `session.new_window`, `session.new_block`, `session.create`, `session.destroy`, `session.close_*`, `session.move_*`, `session.set_*`, `hosts.put`, `server.config_reload`, `server.stop`, `com.superlogical.fs.*` | Refused. A split or a new tab would create a block on the host, and each Pohunek session is already one block: create the session on Linux with `pohunek session new` and it appears as its own window. |
@@ -327,14 +327,21 @@ size, which it does when its window changes.
 
 #### Typing in a Rex.app terminal
 
-Rex.app sends a key as an event, not as bytes (`block.event` with type `key`,
-and the fields the `key` object of the protocol names: the physical key, the
-modifiers, the text it typed and the code point it types without shift). The
-bridge encodes it the way a terminal would, into the session through the client's
-own data stream, so a key types exactly where a byte written by a script would
-land. A key event never takes the `session.input` fallback: the daemon appends a
-carriage return to what it writes, so a typed `r` would submit the line. A client
-without a data stream is told to open one instead.
+Rex.app sends a key on the path that gives key bindings the first chance at it:
+`client.key`, with the fields the `key` object of the protocol names (the
+physical key, the modifiers, the text it typed and the code point it types
+without shift). A real Rex server runs that key past its configuration file and
+the client's scripts first; this bridge has neither, so nothing can take it and
+the key goes straight to the block, which is what the protocol says happens when
+no function takes it. A key can also arrive as a `block.event` of type `key`,
+which goes straight to the block; both paths use the same parser and encoder, so
+a key types the same bytes whichever one it takes.
+
+The bridge encodes it the way a terminal would, into the session through the
+client's own data stream, so a key types exactly where a byte written by a script
+would land. A key event never takes the `session.input` fallback: the daemon
+appends a carriage return to what it writes, so a typed `r` would submit the
+line. A client without a data stream is told to open one instead.
 
 The encoding is complete for what a keyboard sends: printable text and UTF-8,
 `Ctrl-`<key> including `Ctrl-C`, `Ctrl-D` and `Ctrl-Z`, `Alt` as a leading
@@ -358,13 +365,15 @@ encoded with the tracker of the stream its bytes travel on: another client's
 stream opening or ending on the same block changes nothing about it. The
 snapshot a stream opens with is history and is not replayed into the tracker.
 
-What the bridge does not encode: a released key (a terminal writes nothing), a
-horizontal wheel, and `client.key`, which is the key-binding path a Rex server's
-Lua scripts own. A key is never logged, not even its name: a typed password is a
-key event like any other. The same ownership rules as `pohunek attach` apply,
-because the bytes travel the same path a client typed in: the admitted peer is
-the same account, and a connection that is not attached to the session cannot
-type at all.
+What the bridge does not encode: a released key and a key that is still part of a
+composition (a terminal writes nothing for either), and a horizontal wheel. A
+keystroke that a key binding would turn into an action has no meaning here,
+because there are no bindings: it is typed into the block like every other key.
+Neither a key nor the text it typed is ever logged: a typed password is a key
+event like any other, and the debug log keeps only the names of the fields it
+arrived with. The same ownership rules as `pohunek attach` apply, because the
+bytes travel the same path a client typed in: the admitted peer is the same
+account, and a connection that is not attached to the session cannot type at all.
 
 ## Rex host spike
 

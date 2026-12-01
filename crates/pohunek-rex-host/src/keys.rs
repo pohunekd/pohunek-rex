@@ -277,6 +277,13 @@ fn typed(event: &KeyEvent) -> Option<char> {
 
 /// Encode one key event into the bytes the program receives.
 pub fn encode(event: &KeyEvent, modes: &TerminalModes) -> Vec<u8> {
+    // A key that is still part of a composition, such as a dead key or an input
+    // method preedit, is not a keystroke yet: a real Rex terminal block received
+    // nothing for it, and neither may the program behind this bridge.
+    if event.composing {
+        return Vec::new();
+    }
+
     // A released key wrote nothing when it was pressed too; the terminal block
     // ignores it, and so does the bridge.
     if event.action == Action::Release {
@@ -994,6 +1001,35 @@ mod tests {
         let mut repeated = event("key_a", "", "a", Some('a'));
         repeated.action = Action::Repeat;
         assert_eq!(bytes(&repeated, &modes), b"a");
+    }
+
+    /// A key in the middle of a composition is not a keystroke yet.
+    ///
+    /// A real Rex terminal block received nothing for a composing key, so a dead
+    /// key or an input method preedit must not type half a character, and the
+    /// same key with the composition finished types the character.
+    #[test]
+    fn a_composing_key_writes_nothing() {
+        let modes = TerminalModes::default();
+        for mut composing in [
+            event("key_e", "", "e", Some('e')),
+            event("dead_acute", "", "", None),
+            event("arrow_up", "", "", None),
+            event("key_c", "ctrl", "", Some('c')),
+        ] {
+            composing.composing = true;
+            assert!(
+                bytes(&composing, &modes).is_empty(),
+                "a composing key must write nothing: {}",
+                composing.key
+            );
+            composing.composing = false;
+            assert!(
+                !bytes(&composing, &modes).is_empty() || composing.key == "dead_acute",
+                "the same key types once the composition is finished: {}",
+                composing.key
+            );
+        }
     }
 
     /// Super (Command on a Mac) is the client's own modifier: a character is
