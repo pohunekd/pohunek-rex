@@ -370,12 +370,28 @@ pub fn encode(event: &KeyEvent, modes: &TerminalModes) -> Vec<u8> {
     }
 
     // Everything else types its text, and a control modifier turns that text
-    // into a control byte. A text of more than one character is a composition
-    // result, and it goes in whole. The modifiers the client consumed to
-    // produce the text do not apply to it again.
+    // into a control byte. A text of more than one character is not a keystroke
+    // but text somebody else chose, such as a composition result, a drop or an
+    // input method commit, so it gets the filter a paste gets: no ESC and no
+    // control character other than tab, newline and carriage return reach the
+    // program. That filter is what this branch says, and nothing else: a
+    // single-character text, and a multi-character text with ctrl or alt, take
+    // the branches below and keep their own encoding.
+    //
+    // The text is not framed with the bracketed-paste markers even while the
+    // program asks for pastes to be bracketed. A terminal types an input method
+    // commit as text and does not bracket it, and the programs that turn
+    // bracketed paste on by default (bash 5.1+, zsh, the agent CLIs) would then
+    // treat every committed word as a paste.
+    //
+    // The bytes are the ones the text carries, a newline included: the only
+    // measured multi-character text was taken in default modes and written
+    // unchanged, and a keystroke that means a line break is Enter, which writes
+    // `\r`. The modifiers the client consumed to produce the text do not apply
+    // to it again.
     let text_mods = event.text_mods();
     if !text_mods.ctrl() && !text_mods.alt() && event.text.chars().count() > 1 {
-        return event.text.clone().into_bytes();
+        return paste_text(&event.text);
     }
     match typed(event) {
         Some(character) => encode_character(
@@ -893,6 +909,64 @@ mod tests {
         assert_eq!(
             bytes(&event("key_e", "", "\u{103}\u{107}", Some('e')), &modes),
             "\u{103}\u{107}".as_bytes()
+        );
+    }
+
+    /// A key whose text is more than one character is filtered like a paste.
+    ///
+    /// A composition result, a drop or an input method commit arrives as one
+    /// `key` event carrying the whole text. It is text somebody else chose, so
+    /// it is filtered the way a paste is: the ESC inside it goes. It is not
+    /// framed with the bracketed-paste markers even when the program asked for
+    /// them, because a terminal types a commit as text and does not bracket it,
+    /// and the bytes are the text's own, a newline included.
+    #[test]
+    fn a_multi_character_key_text_goes_through_the_paste_filter() {
+        let bracketed = TerminalModes::default().with_bracketed_paste(true);
+        let smuggled = event("key_e", "", "a\u{1b}[201~b", Some('e'));
+        assert_eq!(
+            bytes(&smuggled, &bracketed),
+            b"a[201~b".to_vec(),
+            "the ESC in a key's text goes, and no marker frames the text"
+        );
+        assert_eq!(
+            bytes(&smuggled, &TerminalModes::default()),
+            b"a[201~b".to_vec(),
+            "the same bytes without bracketed paste"
+        );
+
+        // The whole text goes in, in the bytes the text has: a measured
+        // composition result is written unchanged in bracketed modes too.
+        assert_eq!(
+            bytes(&event("key_e", "", "\u{103}\u{107}", Some('e')), &bracketed),
+            "\u{103}\u{107}".as_bytes().to_vec(),
+            "a composition result is typed whole, unbracketed"
+        );
+        assert_eq!(
+            bytes(&event("key_e", "", "a\tb\rc", Some('e')), &bracketed),
+            b"a\tb\rc".to_vec(),
+            "a tab and a carriage return stay"
+        );
+
+        // A newline stays a newline: this branch takes the filter only, not the
+        // plain-mode rewrite a paste gets.
+        assert_eq!(
+            bytes(
+                &event("key_e", "", "one\ntwo", Some('e')),
+                &TerminalModes::default()
+            ),
+            b"one\ntwo".to_vec(),
+            "a key text keeps its newline where a paste would write one\rtwo"
+        );
+
+        // Every control character a paste loses is lost here too.
+        assert_eq!(
+            bytes(
+                &event("key_e", "", "\u{7}text\u{9b}", Some('e')),
+                &bracketed
+            ),
+            b"text".to_vec(),
+            "a C0 and a C1 control in a key's text are dropped"
         );
     }
 
