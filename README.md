@@ -294,14 +294,19 @@ complete UTF-8 characters, so it cannot land inside a program's own sequence or
 split a character.
 
 A message that is due while a sequence is open waits for the next bytes that end
-it, which is usually the same chunk. If the program stops writing in the middle
-of a sequence, the message is not held forever: after one second the bridge
-cancels that sequence with CAN, the byte that ends one without a final byte, and
-sends the size, so the grid does not stay stale while the program is quiet. A
-stream that opens while a resize is in flight corrects itself right away: the
-bridge remembers the last size it applied to each block, with a stamp, so a
-stream that announced a size from before the resize learns about the newer one
-and draws it.
+it, which is usually the same chunk. The wait is bounded by quiet time, not by
+the time the message has been due: if the stream has been quiet for a second
+while a sequence is open, the bridge cancels that sequence with CAN, the byte
+that ends one without a final byte, and sends the size, so the grid does not stay
+stale while the program is silent. A program that is still writing is never cut,
+which matters because a long OSC 52, OSC 1337 or sixel payload can take longer
+than that to reach a slow client; the bound is only reached once the bytes stop
+coming. The rest of a cancelled sequence is drawn by the terminal as text, which
+is the price of ending it; that only happens to a program that stopped writing in
+the middle of one. A stream that opens while a resize is in flight corrects itself
+right away: the bridge remembers the last size it applied to each block, with a
+stamp, so a stream that announced a size from before the resize learns about the
+newer one and draws it.
 
 A Pohunek PTY has one size, shared by every client attached to it, exactly as it
 is for two `pohunek attach` clients: the last `resize` wins and

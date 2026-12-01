@@ -213,8 +213,8 @@ impl ResizeSlots {
         );
     }
 
-    fn release(&mut self, connection: u64) {
-        self.slots.remove(&connection);
+    fn release(&mut self, connection: u64) -> Option<String> {
+        self.slots.remove(&connection).map(|slot| slot.block_id)
     }
 }
 
@@ -265,9 +265,25 @@ impl Inner {
             .bind(connection, block_id, nonce, sender);
     }
 
-    /// Drop the announcer of one data connection.
+    /// Drop the announcer of one data connection, and the remembered size of a
+    /// block no stream shows any more.
     fn release_resize(&self, connection: u64) {
-        self.resizes.lock().expect("resizes").release(connection);
+        let block_id = self.resizes.lock().expect("resizes").release(connection);
+        // The log exists so a stream that opens while a resize is in flight can
+        // correct itself; with no stream of the block left it has no reader, and
+        // a new stream reads the size from the backend anyway.
+        if let Some(block_id) = block_id {
+            let still_watched = self
+                .resizes
+                .lock()
+                .expect("resizes")
+                .slots
+                .values()
+                .any(|slot| slot.block_id == block_id);
+            if !still_watched {
+                self.sizes.lock().expect("sizes").remove(&block_id);
+            }
+        }
     }
 
     /// Announce a terminal size on every data stream that shows the block.
@@ -1832,8 +1848,11 @@ async fn data_connection(
                 rows = size.1,
                 "a resize landed while the stream was opening"
             );
-            pending = Some(PendingResize::new(resize_apc(nonce, size.0, size.1)));
-            if !flush_resizes(&mut sink, &mut vt, &mut pending).await {
+            pending = Some(PendingResize {
+                bytes: resize_apc(nonce, size.0, size.1),
+                since: Instant::now(),
+            });
+            if !flush_resizes(&mut sink, &mut vt, &mut pending, Instant::now(), false).await {
                 return;
             }
         }
@@ -1845,9 +1864,12 @@ async fn data_connection(
                 .send(Message::Binary(format!("{text}\r\n").into_bytes().into()))
                 .await;
             // Keep the connection open the way a terminal would: read until the
-            // client leaves.
+            // client leaves. A script produces one chunk and then nothing, so
+            // from here on the stream is quiet.
+            let last_chunk = Instant::now();
             loop {
                 tokio::select! {
+                    biased;
                     message = stream.next() => match message {
                         Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
                         Some(Ok(_)) => {}
@@ -1855,12 +1877,12 @@ async fn data_connection(
                     received = resize_rx.changed() => {
                         if received.is_err() { break }
                         take_resize(&mut resize_rx, &mut pending);
-                        if !flush_resizes(&mut sink, &mut vt, &mut pending).await {
+                        if !flush_resizes(&mut sink, &mut vt, &mut pending, last_chunk, false).await {
                             break;
                         }
                     }
-                    _ = hold_deadline(&pending) => {
-                        if !flush_resizes(&mut sink, &mut vt, &mut pending).await {
+                    _ = hold_deadline(&pending, last_chunk) => {
+                        if !flush_resizes(&mut sink, &mut vt, &mut pending, last_chunk, true).await {
                             break;
                         }
                     }
@@ -1874,8 +1896,25 @@ async fn data_connection(
             let (input_tx, mut input_rx) = mpsc::channel::<Vec<u8>>(64);
             inner.bind_input(&ticket.owner, connection, &ticket.block_id, input_tx);
             let mut buffer = vec![0u8; 32 * 1024];
+            // When this stream last gave bytes. The hold bound is the time the
+            // stream has been *quiet*, not the time the size has been due: a
+            // program that is still writing a long OSC 52 or sixel payload is
+            // not stalled, and cutting its sequence would draw the rest of it
+            // on the grid as text.
+            let mut last_chunk = Instant::now();
             loop {
+                // A ready reader always wins over the hold timer, so the
+                // abort cannot happen while bytes are arriving.
                 tokio::select! {
+                    biased;
+                    input = input_rx.recv() => {
+                        let Some(bytes) = input else { break };
+                        let count = bytes.len();
+                        if pohunek.write_all(&bytes).await.is_err() {
+                            break;
+                        }
+                        tracing::info!(event = "data.input", block_id = %ticket.block_id, bytes = count, "typed");
+                    }
                     read = pohunek.read(&mut buffer) => {
                         match read {
                             Ok(0) => {
@@ -1883,11 +1922,12 @@ async fn data_connection(
                                 break;
                             }
                             Ok(count) => {
+                                last_chunk = Instant::now();
                                 // A message that was due before this chunk goes
                                 // first, then the chunk, and then whatever the
                                 // chunk itself made due: a chunk that ends a
                                 // sequence is the moment a held resize can go.
-                                if !flush_resizes(&mut sink, &mut vt, &mut pending).await {
+                                if !flush_resizes(&mut sink, &mut vt, &mut pending, last_chunk, false).await {
                                     break;
                                 }
                                 let chunk = &buffer[..count];
@@ -1895,7 +1935,7 @@ async fn data_connection(
                                     break;
                                 }
                                 vt.feed(chunk);
-                                if !flush_resizes(&mut sink, &mut vt, &mut pending).await {
+                                if !flush_resizes(&mut sink, &mut vt, &mut pending, last_chunk, false).await {
                                     break;
                                 }
                             }
@@ -1905,26 +1945,10 @@ async fn data_connection(
                             }
                         }
                     }
-                    input = input_rx.recv() => {
-                        let Some(bytes) = input else { break };
-                        let count = bytes.len();
-                        if pohunek.write_all(&bytes).await.is_err() {
-                            break;
-                        }
-                        tracing::info!(event = "data.input", block_id = %ticket.block_id, bytes = count, "typed");
-                    }
                     received = resize_rx.changed() => {
                         if received.is_err() { break }
                         take_resize(&mut resize_rx, &mut pending);
-                        if !flush_resizes(&mut sink, &mut vt, &mut pending).await {
-                            break;
-                        }
-                    }
-                    _ = hold_deadline(&pending) => {
-                        // The stream sat inside a sequence for the whole bound:
-                        // cancel it and announce the size, so the grid does not
-                        // stay stale until the program writes again.
-                        if !flush_resizes(&mut sink, &mut vt, &mut pending).await {
+                        if !flush_resizes(&mut sink, &mut vt, &mut pending, last_chunk, false).await {
                             break;
                         }
                     }
@@ -1933,6 +1957,14 @@ async fn data_connection(
                             Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
                             Some(Ok(Message::Ping(payload))) => { let _ = sink.send(Message::Pong(payload)).await; }
                             Some(Ok(_)) => {}
+                        }
+                    }
+                    _ = hold_deadline(&pending, last_chunk) => {
+                        // The stream stayed inside a sequence and stopped
+                        // writing: cancel it and announce the size, so the grid
+                        // does not stay stale until the program speaks again.
+                        if !flush_resizes(&mut sink, &mut vt, &mut pending, last_chunk, true).await {
+                            break;
                         }
                     }
                 }
@@ -1949,34 +1981,35 @@ struct PendingResize {
     since: Instant,
 }
 
-impl PendingResize {
-    fn new(bytes: Vec<u8>) -> Self {
-        Self {
-            bytes,
-            since: Instant::now(),
-        }
-    }
-}
-
 /// Take the newest size the announcer left for this stream, if any.
 fn take_resize(rx: &mut watch::Receiver<Option<Vec<u8>>>, pending: &mut Option<PendingResize>) {
     // The newest size wins: an older one that never went out is simply
-    // replaced, it can only name a size the terminal no longer has.
+    // replaced, it can only name a size the terminal no longer has. The moment
+    // it became due stays, so a drag that keeps arriving cannot push the bound
+    // ahead of it for ever.
     if let Some(bytes) = rx.borrow_and_update().clone() {
-        *pending = Some(PendingResize::new(bytes));
+        let since = pending
+            .as_ref()
+            .map(|pending| pending.since)
+            .unwrap_or_else(Instant::now);
+        *pending = Some(PendingResize { bytes, since });
     }
 }
 
 /// When a held message gives up waiting for the stream to come back to ground.
 ///
-/// The sleep is only selected while something is pending, so an idle stream
-/// wakes for nothing.
-async fn hold_deadline(pending: &Option<PendingResize>) {
+/// The bound counts quiet time: the timer waits until the later of the moment
+/// the size became due and the moment the stream last gave bytes, so a program
+/// that is still writing a long sequence is never cut. The sleep is only
+/// selected while something is pending, so an idle stream wakes for nothing.
+async fn hold_deadline(pending: &Option<PendingResize>, last_chunk: Instant) {
     match pending {
         Some(pending) => {
             // A few milliseconds past the bound, so the timer cannot fire on
             // the wrong side of it and leave the loop waiting again.
-            let deadline = pending.since + crate::stream::HOLD_LIMIT + Duration::from_millis(5);
+            let deadline = pending.since.max(last_chunk)
+                + crate::stream::HOLD_LIMIT
+                + Duration::from_millis(5);
             tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await
         }
         None => std::future::pending().await,
@@ -1987,13 +2020,19 @@ async fn hold_deadline(pending: &Option<PendingResize>) {
 ///
 /// Returns `false` when the client is gone. The decision itself is
 /// [`crate::stream::insertion`]: between sequences and characters the message
-/// goes out, inside one it waits, and a stream that sat inside one past the
-/// bound has that sequence cancelled with CAN first so the message is not held
-/// for as long as the program stays quiet.
+/// goes out, inside one it waits, and a stream that has been quiet inside one
+/// for the whole bound has that sequence cancelled with CAN first, so the
+/// message is not held for as long as the program stays quiet.
+///
+/// Only the hold timer may abort a sequence (`may_abort`); every flush that
+/// follows a chunk may only send or wait, because the sequence is still
+/// arriving at that point.
 async fn flush_resizes<S>(
     sink: &mut S,
     vt: &mut SequenceState,
     pending: &mut Option<PendingResize>,
+    last_chunk: Instant,
+    may_abort: bool,
 ) -> bool
 where
     S: SinkExt<Message> + Unpin,
@@ -2002,14 +2041,17 @@ where
     let Some(due) = pending.as_ref() else {
         return true;
     };
-    let bytes = match crate::stream::insertion(vt.is_ground(), due.since.elapsed()) {
+    // How long the stream has been quiet, counted from whichever came later:
+    // the size becoming due, or the last bytes the stream gave.
+    let quiet = Instant::now().saturating_duration_since(due.since.max(last_chunk));
+    let bytes = match crate::stream::insertion(vt.is_ground(), quiet, may_abort) {
         crate::stream::Insertion::Send => due.bytes.clone(),
         crate::stream::Insertion::Wait => return true,
         crate::stream::Insertion::SendAfterAbort => {
             tracing::info!(
                 event = "data.resize_abort",
-                held_ms = due.since.elapsed().as_millis() as u64,
-                "a sequence stayed open, so it is cancelled before the resize"
+                quiet_ms = quiet.as_millis() as u64,
+                "a sequence stayed open and the stream went quiet, so it is cancelled before the resize"
             );
             let mut bytes = vec![crate::stream::CANCEL];
             bytes.extend_from_slice(&due.bytes);
@@ -2929,25 +2971,31 @@ mod tests {
 
         // The stream is inside a CSI that the program is still writing.
         vt.feed(b"\x1b[1;");
-        let mut pending = Some(PendingResize::new(apc.clone()));
-        assert!(flush_resizes(&mut sink, &mut vt, &mut pending).await);
+        let mut pending = Some(PendingResize {
+            bytes: apc.clone(),
+            since: Instant::now(),
+        });
+        assert!(flush_resizes(&mut sink, &mut vt, &mut pending, Instant::now(), false).await);
         assert!(sink.frames.is_empty(), "nothing may go inside the CSI");
         assert!(pending.is_some(), "the message is kept, not dropped");
 
         // The chunk that ends the sequence: the flush after it must send.
         vt.feed(b"41H");
-        assert!(flush_resizes(&mut sink, &mut vt, &mut pending).await);
+        assert!(flush_resizes(&mut sink, &mut vt, &mut pending, Instant::now(), false).await);
         assert_eq!(sink.texts(), vec![String::from_utf8_lossy(&apc)]);
         assert!(pending.is_none(), "a sent message is not sent twice");
 
-        // A stream that stops inside a sequence gives up the bound, not the
-        // message: the sequence is cancelled first.
+        // A stream that stays quiet inside a sequence gives up the bound, not
+        // the message: the sequence is cancelled first.
         let mut sink = Collect::new();
         let mut vt = SequenceState::new();
         vt.feed(b"\x1b]0;title");
-        let mut stale = Some(PendingResize::new(apc.clone()));
-        stale.as_mut().expect("pending").since = Instant::now() - crate::stream::HOLD_LIMIT;
-        assert!(flush_resizes(&mut sink, &mut vt, &mut stale).await);
+        let mut stale = Some(PendingResize {
+            bytes: apc.clone(),
+            since: Instant::now() - crate::stream::HOLD_LIMIT * 3,
+        });
+        let quiet_since = Instant::now() - crate::stream::HOLD_LIMIT * 2;
+        assert!(flush_resizes(&mut sink, &mut vt, &mut stale, quiet_since, true).await);
         let frames = sink.frames.clone();
         assert_eq!(frames.len(), 1);
         assert_eq!(
@@ -2962,6 +3010,54 @@ mod tests {
             "the tracker starts again where the terminal is after CAN, or it \
              would stay a sequence behind for the rest of the stream"
         );
+    }
+
+    /// A sequence that is still arriving is not a stalled program: the bound
+    /// counts the time the stream has been quiet, so a long OSC 52 or sixel
+    /// payload that takes longer than the bound to reach a slow client is never
+    /// cut. Its tail would be drawn on the grid as text.
+    #[tokio::test]
+    async fn a_sequence_that_is_still_arriving_is_never_cancelled() {
+        let apc = resize_apc(7, 111, 41);
+        let mut sink = Collect::new();
+        let mut vt = SequenceState::new();
+        vt.feed(b"\x1b]52;c;aGVsbG8gd29ybGQ");
+        let mut pending = Some(PendingResize {
+            bytes: apc.clone(),
+            since: Instant::now() - crate::stream::HOLD_LIMIT * 5,
+        });
+
+        // The last chunk arrived a moment ago, so the stream is not quiet: even
+        // the timer may not abort, and a chunk flush may not abort at all.
+        let just_now = Instant::now();
+        assert!(
+            flush_resizes(&mut sink, &mut vt, &mut pending, just_now, true).await,
+            "the flush reports that the client is still there"
+        );
+        assert!(
+            sink.frames.is_empty(),
+            "a sequence that is still arriving must not be cancelled"
+        );
+        assert!(
+            pending.is_some(),
+            "the message waits for the sequence to end"
+        );
+        assert!(!vt.is_ground(), "the tracker still knows where it is");
+
+        // The same message flushed from a chunk path may not abort even after a
+        // long wait, because at that moment the bytes are arriving.
+        let long_ago = Instant::now() - crate::stream::HOLD_LIMIT * 10;
+        assert!(flush_resizes(&mut sink, &mut vt, &mut pending, long_ago, false).await);
+        assert!(
+            sink.frames.is_empty(),
+            "only the timer may cancel a sequence"
+        );
+
+        // Once the sequence ends, the message goes out as it is, with no CAN.
+        vt.feed(b";aGVsbG8=\x1b\\");
+        assert!(flush_resizes(&mut sink, &mut vt, &mut pending, Instant::now(), false).await);
+        assert_eq!(sink.texts(), vec![String::from_utf8_lossy(&apc)]);
+        assert!(pending.is_none());
     }
 
     /// The size a client asks for is parsed strictly: a missing, zero or

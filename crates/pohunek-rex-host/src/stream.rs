@@ -26,11 +26,14 @@ use std::time::Duration;
 
 /// How long a message may wait for the stream to come back to ground.
 ///
-/// Past it the open sequence is cancelled with [`CANCEL`], which is the only
-/// byte that ends a sequence without a final byte, so the message is not held
-/// by a program that stopped writing in the middle of one. A sequence that only
-/// arrives in parts, as a large OSC payload passing through a pipe, normally
-/// finishes well inside this bound.
+/// Past it, and only once the stream has been *quiet* for that long, the open
+/// sequence is cancelled with [`CANCEL`], which is the only byte that ends a
+/// sequence without a final byte. The bound is on quiet time and not on the
+/// time the message has been due, because a program that is still writing a long
+/// OSC 52 or sixel payload is not stalled: cutting its sequence would draw the
+/// rest of it on the grid as text. A sequence that only arrives in parts, as a
+/// large OSC payload passing through a pipe, normally finishes well inside this
+/// bound.
 pub const HOLD_LIMIT: Duration = Duration::from_secs(1);
 
 /// The byte that cancels an open escape sequence.
@@ -50,12 +53,15 @@ pub enum Insertion {
 
 /// The insertion decision for a stream in the given state.
 ///
-/// `waiting` is how long the message has been due. The decision is a function
-/// of those two facts alone, so it can be tested without timers.
-pub fn insertion(ground: bool, waiting: Duration) -> Insertion {
+/// `quiet` is how long the stream has been without bytes, counted from the later
+/// of the moment the message became due and the last chunk. `may_abort` is true
+/// only for the hold timer: a flush that follows a chunk may never cancel a
+/// sequence, because at that point the sequence may still be arriving.
+///
+pub fn insertion(ground: bool, quiet: Duration, may_abort: bool) -> Insertion {
     if ground {
         Insertion::Send
-    } else if waiting >= HOLD_LIMIT {
+    } else if may_abort && quiet >= HOLD_LIMIT {
         Insertion::SendAfterAbort
     } else {
         Insertion::Wait
@@ -358,17 +364,33 @@ mod tests {
 
     #[test]
     fn a_message_is_sent_now_held_or_prefix_with_a_cancel() {
-        assert_eq!(insertion(true, Duration::ZERO), Insertion::Send);
-        assert_eq!(insertion(false, Duration::ZERO), Insertion::Wait);
+        assert_eq!(insertion(true, Duration::ZERO, false), Insertion::Send);
+        assert_eq!(insertion(false, Duration::ZERO, true), Insertion::Wait);
         assert_eq!(
-            insertion(false, HOLD_LIMIT - Duration::from_millis(1)),
+            insertion(false, HOLD_LIMIT - Duration::from_millis(1), true),
             Insertion::Wait
         );
         assert_eq!(
-            insertion(false, HOLD_LIMIT),
+            insertion(false, HOLD_LIMIT, true),
             Insertion::SendAfterAbort,
-            "a stream held inside a sequence gives up the bound, not the message"
+            "a stream that has been quiet inside a sequence gives up the bound, not the message"
         );
-        assert_eq!(insertion(true, HOLD_LIMIT * 2), Insertion::Send);
+        assert_eq!(insertion(true, HOLD_LIMIT * 2, true), Insertion::Send);
+    }
+
+    #[test]
+    fn only_the_hold_timer_may_cancel_a_sequence() {
+        // A flush that follows a chunk sees the bytes still arriving, so it may
+        // wait for as long as the program keeps writing.
+        assert_eq!(
+            insertion(false, HOLD_LIMIT * 60, false),
+            Insertion::Wait,
+            "a sequence that is still arriving must never be cancelled"
+        );
+        assert_eq!(
+            insertion(false, HOLD_LIMIT * 60, true),
+            Insertion::SendAfterAbort,
+            "the timer may cancel it once the stream is quiet"
+        );
     }
 }
