@@ -37,9 +37,7 @@ use tokio_tungstenite::WebSocketStream;
 
 use crate::admission::{self, Gate, Refusal, ScopeId};
 use crate::backend::pohunek::Pohunek;
-use crate::backend::{
-    fake, Backend, Entry, Model, RexError, RexResult, Source, Window, TERMINAL_CREATOR,
-};
+use crate::backend::{fake, Backend, Model, RexError, RexResult, Source, Window, TERMINAL_CREATOR};
 use crate::catalogue;
 use crate::ghostsnap::Snapshot;
 use crate::help;
@@ -2801,10 +2799,11 @@ async fn refresh_loop(inner: Arc<Inner>) {
                     sessions = refreshed.snapshot.sessions().len(),
                     listed = refreshed.snapshot.listed(),
                     changed = refreshed.changed,
+                    affected = refreshed.affected.len(),
                     "session list read"
                 );
-                if refreshed.changed {
-                    publish_session_view(&inner, refreshed.snapshot.sessions());
+                if !refreshed.affected.is_empty() {
+                    publish_session_view(&inner, &refreshed.affected);
                 }
             }
             Err(error) => {
@@ -2930,13 +2929,14 @@ async fn subscribe_events(inner: &Arc<Inner>) -> Result<()> {
     Ok(())
 }
 
-/// Tell every subscribed client that the tree changed.
+/// Tell every subscribed client about the sessions that changed.
 ///
 /// Called with the snapshot the refresh loop has just stored, so a client that
 /// reloads from it sees the sessions the event was about. One message per
-/// session of the snapshot, because that is the shape the protocol gives a
-/// session event.
-fn publish_session_view(inner: &Arc<Inner>, sessions: &[Entry]) {
+/// affected session, because that is the shape the protocol gives a session
+/// event and the only shape a client can redraw from: naming the whole tree
+/// made every window redraw for a change it does not show.
+fn publish_session_view(inner: &Arc<Inner>, affected: &[String]) {
     let revision = inner.next_revision();
     let payload = json!({
         "type": "session_view_changed",
@@ -2948,11 +2948,11 @@ fn publish_session_view(inner: &Arc<Inner>, sessions: &[Entry]) {
         let subscribers = inner.subscribers.lock().expect("subscribers");
         subscribers.clone()
     };
-    for entry in sessions {
+    for session_id in affected {
         let event = json!({
             "type": "session_event",
             "payload": {
-                "session_id": entry.id,
+                "session_id": session_id,
                 "event": payload,
             },
         });
@@ -2977,7 +2977,7 @@ fn publish_session_view(inner: &Arc<Inner>, sessions: &[Entry]) {
     tracing::info!(
         event = "events.session_view_changed",
         revision,
-        sessions = sessions.len(),
+        affected = affected.len(),
         deliveries = sent,
         "emitted"
     );
@@ -4462,40 +4462,130 @@ mod tests {
             .add_session("session:two", "block:two");
         inner.backend.catalogue().wake();
 
-        // One message per session of the new snapshot, in order: the session
-        // that was there, and the one the client could not see before.
-        let mut sessions = Vec::new();
-        let mut revisions = Vec::new();
-        for _ in 0..2 {
-            let event = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
-                .await
-                .expect("the tree change reaches the client")
-                .expect("the channel is open");
-            assert_eq!(event["type"], "session_event");
-            assert_eq!(
-                event["payload"]["event"]["type"], "session_view_changed",
-                "a reload is what the client is asked for"
-            );
-            sessions.push(
-                event["payload"]["session_id"]
-                    .as_str()
-                    .unwrap_or("")
-                    .to_string(),
-            );
-            revisions.push(event["payload"]["event"]["payload"]["revision"].clone());
-        }
+        // One message, for the one session that changed: naming every session
+        // would make every window redraw for a session it already shows.
+        let event = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+            .await
+            .expect("the tree change reaches the client")
+            .expect("the channel is open");
+        assert_eq!(event["type"], "session_event");
         assert_eq!(
-            sessions.last().map(String::as_str),
-            Some("session:two"),
-            "the client is told about the session it could not see"
+            event["payload"]["event"]["type"], "session_view_changed",
+            "a reload is what the client is asked for"
         );
         assert_eq!(
-            revisions[0], revisions[1],
-            "both messages are one emission, with one revision"
+            event["payload"]["session_id"].as_str(),
+            Some("session:two"),
+            "the event names the session that changed"
         );
         assert!(
             receiver.try_recv().is_err(),
-            "one message per session, no more"
+            "only the session that changed is named"
+        );
+        refresher.abort();
+    }
+
+    /// A session that is renamed is the only one an event names, even though
+    /// the tree holds many sessions.
+    #[tokio::test(start_paused = true)]
+    async fn a_rename_names_one_session() {
+        let inner = test_inner();
+        let source = inner.backend.fake_source().expect("the fake source");
+        source.add_session("session:two", "block:two");
+        source.add_session("session:three", "block:three");
+        inner.backend.refresh().await.expect("the first read");
+        let (sender, mut receiver) = mpsc::channel(16);
+        inner.subscribers.lock().expect("subscribers").push(sender);
+        let refresher = tokio::spawn(refresh_loop(inner.clone()));
+
+        source.rename("session:two", "renamed");
+        inner.backend.catalogue().wake();
+
+        let event = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+            .await
+            .expect("the rename reaches the client")
+            .expect("the channel is open");
+        assert_eq!(
+            event["payload"]["session_id"].as_str(),
+            Some("session:two"),
+            "the renamed session, and only it"
+        );
+        assert!(
+            receiver.try_recv().is_err(),
+            "the sessions that did not change are not named"
+        );
+        refresher.abort();
+    }
+
+    /// Polls are not a reason to read: five requests spread over three seconds
+    /// used to wake the refresher five times, and the whole session list with
+    /// them.
+    #[tokio::test(start_paused = true)]
+    async fn polls_do_not_make_the_bridge_read() {
+        let inner = test_inner();
+        inner.backend.refresh().await.expect("the first read");
+        let refresher = tokio::spawn(refresh_loop(inner.clone()));
+        tokio::task::yield_now().await;
+        inner
+            .backend
+            .fake_source()
+            .expect("the fake source")
+            .clear_calls();
+
+        for _ in 0..5 {
+            tokio::time::advance(Duration::from_millis(600)).await;
+            let answered = inner
+                .backend
+                .catalogue()
+                .view(|| async { Err(RexError::new("internal", "never")) })
+                .await;
+            assert!(answered.is_ok(), "the snapshot answers");
+        }
+
+        let reads = inner
+            .backend
+            .fake_source()
+            .expect("the fake source")
+            .calls("fetch");
+        assert!(
+            reads <= 1,
+            "five polls over three seconds made {reads} reads, and only the refresher's own timer may read"
+        );
+        refresher.abort();
+    }
+
+    /// A change that is not in the session list - a block's size, which is what
+    /// a client sizes its stream to - still names the session that owns it.
+    #[tokio::test(start_paused = true)]
+    async fn a_block_size_change_names_its_session() {
+        let inner = test_inner();
+        let source = inner.backend.fake_source().expect("the fake source");
+        inner.backend.refresh().await.expect("the first read");
+        let (sender, mut receiver) = mpsc::channel(16);
+        inner.subscribers.lock().expect("subscribers").push(sender);
+        let refresher = tokio::spawn(refresh_loop(inner.clone()));
+
+        source.set_size(120, 40);
+        inner.backend.catalogue().wake();
+
+        let event = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+            .await
+            .expect("the size change reaches the client")
+            .expect("the channel is open");
+        assert_eq!(
+            event["payload"]["session_id"].as_str(),
+            Some(
+                inner
+                    .backend
+                    .fake_source()
+                    .expect("the fake source")
+                    .session_id()
+            ),
+            "the session whose block changed"
+        );
+        assert!(
+            receiver.try_recv().is_err(),
+            "the change names one session, not the tree"
         );
         refresher.abort();
     }

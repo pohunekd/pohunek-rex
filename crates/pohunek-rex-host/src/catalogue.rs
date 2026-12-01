@@ -108,7 +108,6 @@ pub struct Snapshot {
     models: HashMap<String, Model>,
     blocks: HashMap<String, BlockRef>,
     listed: usize,
-    built_at: Instant,
 }
 
 impl Snapshot {
@@ -149,13 +148,7 @@ impl Snapshot {
                 .collect(),
             blocks: fetched.blocks,
             listed: fetched.listed,
-            built_at: Instant::now(),
         })
-    }
-
-    /// How long ago this snapshot was read.
-    pub fn age(&self) -> Duration {
-        self.built_at.elapsed()
     }
 
     pub fn sessions(&self) -> &[Entry] {
@@ -189,12 +182,60 @@ impl Snapshot {
     /// Whether this snapshot holds the same tree as another one.
     ///
     /// The source is asked again on every refresh, so two reads that found the
-    /// same tree must not make every client redraw. The age is not part of it.
+    /// same tree must not make every client redraw. Nothing about when it was
+    /// read is part of it.
     pub fn same_as(&self, other: &Snapshot) -> bool {
         self.listed == other.listed
             && self.sessions == other.sessions
             && self.models == other.models
             && self.blocks == other.blocks
+    }
+
+    /// The sessions this snapshot does not hold as the other one did.
+    ///
+    /// A refresh that found a session new, changed or gone is the only reason
+    /// to tell a client about it, and the protocol's session event names one
+    /// session: naming every session makes every window redraw for a change it
+    /// does not show. A session that only moved in the list is not a change.
+    ///
+    /// Everything a session id owns counts as that session: its entry, its
+    /// model - a child session is a window of the root's model, so a child that
+    /// starts or stops and a window title are changes of the root - and the
+    /// blocks it lists, which carry the size a client sized its stream to. A
+    /// change there that no event named would leave the client on the revision
+    /// it already had.
+    pub fn affected(&self, other: &Snapshot) -> Vec<String> {
+        let mut affected: Vec<String> = Vec::new();
+        for entry in &self.sessions {
+            if !self.session_same_as(&entry.id, other) {
+                affected.push(entry.id.clone());
+            }
+        }
+        for old in &other.sessions {
+            if !self.sessions.iter().any(|entry| entry.id == old.id) {
+                affected.push(old.id.clone());
+            }
+        }
+        affected
+    }
+
+    /// Whether one session id holds the same entry, model and blocks in both.
+    fn session_same_as(&self, session_id: &str, other: &Snapshot) -> bool {
+        self.sessions.iter().find(|entry| entry.id == session_id)
+            == other.sessions.iter().find(|entry| entry.id == session_id)
+            && self.models.get(session_id) == other.models.get(session_id)
+            && self.blocks_of(session_id) == other.blocks_of(session_id)
+    }
+
+    /// The blocks one session lists, in a stable order so two reads compare.
+    fn blocks_of(&self, session_id: &str) -> Vec<&BlockRef> {
+        let mut blocks: Vec<&BlockRef> = self
+            .blocks
+            .values()
+            .filter(|block| block.session_id == session_id)
+            .collect();
+        blocks.sort_by(|left, right| left.pohunek_id.cmp(&right.pohunek_id));
+        blocks
     }
 
     /// How many sessions the source listed for this snapshot.
@@ -208,9 +249,11 @@ impl Snapshot {
 pub struct Refreshed {
     /// The snapshot the catalogue holds afterwards.
     pub snapshot: Arc<Snapshot>,
-    /// Whether it differs from the one it replaced, which is the only reason to
-    /// tell the clients that the tree changed.
+    /// Whether it differs from the one it replaced, which is what the log
+    /// reports. `affected` is what decides whether a client hears about it.
     pub changed: bool,
+    /// The sessions that differ, which are the sessions an event names.
+    pub affected: Vec<String>,
 }
 
 /// The stored snapshot, and the rules of keeping it.
@@ -220,8 +263,8 @@ pub struct Catalogue {
     gate: AsyncMutex<()>,
     /// When the last refresh started, for the interval bound.
     last_start: Mutex<Option<Instant>>,
-    /// Wakes the refresher when a read finds the snapshot older than the
-    /// interval, and when a Pohunek session event arrives.
+    /// Wakes the refresher: a Pohunek session event, or a request that missed
+    /// and needs a read that would find what it asked for.
     wake: tokio::sync::Notify,
     limits: Limits,
 }
@@ -243,21 +286,16 @@ impl Catalogue {
     }
 
     /// Ask the refresher to read the list soon.
+    ///
+    /// A Pohunek session event asks, because it is the daemon saying that the
+    /// snapshot it read before the event is out of date; and a request asks when
+    /// it missed, because the read it needs is one that finds the thing it
+    /// asked for. A request that only reads the snapshot does not ask: what a
+    /// client polls for is not news. The refresher reads at least every
+    /// `max_interval` on its own, so nothing a request could ask for waits
+    /// longer than that.
     pub fn wake(&self) {
         self.wake.notify_one();
-    }
-
-    /// A read that found the snapshot older than the interval asks for a
-    /// refresh, at most one wake per read and never more often than the daemon
-    /// is asked anyway: the interval bound is applied when the refresh starts.
-    pub fn wake_if_stale(&self) {
-        let stale = self
-            .current()
-            .map(|snapshot| snapshot.age() >= self.limits.min_interval)
-            .unwrap_or(true);
-        if stale {
-            self.wake();
-        }
     }
 
     /// Wait for a wake, or for the longest age a snapshot may reach.
@@ -313,27 +351,42 @@ impl Catalogue {
         }
         let previous = self.current();
         let snapshot = Arc::new(Snapshot::build(fetch().await?, &self.limits)?);
-        let changed = previous
-            .as_ref()
-            .map(|previous| !snapshot.same_as(previous))
-            .unwrap_or(true);
+        let (changed, affected) = match previous.as_deref() {
+            Some(previous) if snapshot.same_as(previous) => (false, Vec::new()),
+            Some(previous) => (true, snapshot.affected(previous)),
+            // The first read has no predecessor, so every session is news.
+            None => (
+                true,
+                snapshot
+                    .sessions()
+                    .iter()
+                    .map(|entry| entry.id.clone())
+                    .collect(),
+            ),
+        };
         *self.current.write().expect("catalogue") = Some(snapshot.clone());
-        Ok(Some(Refreshed { snapshot, changed }))
+        Ok(Some(Refreshed {
+            snapshot,
+            changed,
+            affected,
+        }))
     }
 
     /// The snapshot a request reads.
     ///
     /// A stored snapshot is returned at once, whatever its age: a request never
-    /// runs the refresh. Only a catalogue that has never been filled reads the
-    /// list here, once, and every request that arrives meanwhile waits for that
-    /// one read instead of starting another.
+    /// runs the refresh and never asks for one. A client polls five methods a
+    /// few times a second, and treating those polls as a reason to read made the
+    /// bridge read the whole list as fast as the interval allowed. Only a
+    /// catalogue that has never been filled reads the list here, once, and every
+    /// request that arrives meanwhile waits for that one read instead of
+    /// starting another.
     pub async fn view<F, Fut>(&self, fetch: F) -> RexResult<Arc<Snapshot>>
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = RexResult<Fetched>>,
     {
         if let Some(snapshot) = self.current() {
-            self.wake_if_stale();
             return Ok(snapshot);
         }
         let _gate = self.gate.lock().await;
@@ -395,6 +448,192 @@ mod tests {
             )]),
             listed: 7,
         }
+    }
+
+    /// A snapshot of the given `(session id, label)` pairs, the shape the two
+    /// reads of a refresh are compared in.
+    fn snapshot_of(entries: &[(&str, &str)]) -> Snapshot {
+        let sessions: Vec<Entry> = entries
+            .iter()
+            .map(|(id, label)| Entry {
+                id: (*id).to_string(),
+                label: (*label).to_string(),
+            })
+            .collect();
+        let models: Vec<Model> = entries
+            .iter()
+            .map(|(id, _)| model(id, &format!("block:{id}")))
+            .collect();
+        let blocks: HashMap<String, BlockRef> = entries
+            .iter()
+            .map(|(id, _)| {
+                let block_id = format!("block:{id}");
+                (
+                    block_id.clone(),
+                    BlockRef {
+                        pohunek_id: format!("pohunek:{id}"),
+                        session_id: (*id).to_string(),
+                        size: Some((80, 24)),
+                    },
+                )
+            })
+            .collect();
+        Snapshot::build(
+            Fetched {
+                sessions,
+                models,
+                blocks,
+                listed: entries.len(),
+            },
+            &Limits::default(),
+        )
+        .expect("a snapshot")
+    }
+
+    /// The event names the sessions that changed, not the whole tree: one rename
+    /// must not make every window redraw.
+    #[test]
+    fn the_difference_names_only_the_sessions_that_changed() {
+        let before = snapshot_of(&[("session:one", "one"), ("session:two", "two")]);
+
+        assert!(
+            before.affected(&before).is_empty(),
+            "the same tree changed nothing"
+        );
+
+        let renamed = snapshot_of(&[("session:one", "one"), ("session:two", "renamed")]);
+        assert_eq!(renamed.affected(&before), vec!["session:two".to_string()]);
+
+        let added = snapshot_of(&[
+            ("session:one", "one"),
+            ("session:two", "two"),
+            ("session:three", "three"),
+        ]);
+        assert_eq!(added.affected(&before), vec!["session:three".to_string()]);
+
+        let removed = snapshot_of(&[("session:one", "one")]);
+        assert_eq!(
+            removed.affected(&before),
+            vec!["session:two".to_string()],
+            "a session that is gone is named too, or the client keeps showing it"
+        );
+
+        let reordered = snapshot_of(&[("session:two", "two"), ("session:one", "one")]);
+        let other = snapshot_of(&[("session:one", "one"), ("session:two", "two")]);
+        assert!(
+            reordered.affected(&other).is_empty(),
+            "the order a source lists sessions in is not a change"
+        );
+    }
+
+    /// A request is not a reason to read: the five methods Rex.app polls would
+    /// otherwise keep the daemon reading the whole list as fast as the interval
+    /// allows.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_never_wakes_the_refresher() {
+        let limits = Limits::default();
+        let catalogue = Catalogue::new(limits.clone());
+        assert!(
+            catalogue
+                .view(|| async { Ok(fetched("session:one", "block:one")) })
+                .await
+                .is_ok(),
+            "the cold read fills the catalogue"
+        );
+
+        // Long past the interval a wake would have been allowed: five polls
+        // still ask for nothing, and nothing is pending after them. Checking
+        // `wait` only before the polls would pass on the old code too.
+        tokio::time::advance(limits.min_interval + Duration::from_millis(1)).await;
+        let reads = AtomicUsize::new(0);
+        for _ in 0..5 {
+            catalogue
+                .view(|| async {
+                    reads.fetch_add(1, Ordering::SeqCst);
+                    Ok(fetched("session:one", "block:one"))
+                })
+                .await
+                .expect("answered from the snapshot");
+            tokio::time::advance(Duration::from_millis(100)).await;
+        }
+        let woken = tokio::time::timeout(Duration::from_millis(1), catalogue.wait()).await;
+        assert!(woken.is_err(), "no wake is pending after five polls");
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            0,
+            "five polls asked for no read"
+        );
+    }
+
+    /// The refresher reads on its own timer even when nobody asks, which is the
+    /// bound that keeps a client that only polls from waiting forever.
+    #[tokio::test(start_paused = true)]
+    async fn the_refresher_waks_itself_at_the_longest_interval() {
+        let limits = Limits::default();
+        let catalogue = Arc::new(Catalogue::new(limits.clone()));
+        let waiting = catalogue.clone();
+        let mut waiter = tokio::spawn(async move { waiting.wait().await });
+        // The timer starts when the waiter is first polled.
+        tokio::task::yield_now().await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1), &mut waiter)
+                .await
+                .is_err(),
+            "nothing woke it yet"
+        );
+
+        tokio::time::advance(limits.max_interval).await;
+        tokio::time::timeout(Duration::from_millis(1), waiter)
+            .await
+            .expect("the timer is a wake of its own")
+            .expect("the waiter did not panic");
+    }
+
+    /// A child session is a window of the root's model, and a block carries the
+    /// size a client sized its stream to: a change there is a change of the
+    /// session that owns it, even though the entry the list reports is the same,
+    /// and an event that named nothing would leave the client on its old revision.
+    #[test]
+    fn a_change_under_a_session_marks_that_session() {
+        let before = snapshot_of(&[("session:one", "one"), ("session:two", "two")]);
+
+        let mut titled = snapshot_of(&[("session:one", "one"), ("session:two", "two")]);
+        titled
+            .models
+            .get_mut("session:one")
+            .expect("the model")
+            .windows[0]
+            .title = "another title".to_string();
+        assert_eq!(
+            titled.affected(&before),
+            vec!["session:one".to_string()],
+            "a window title is the root session's change"
+        );
+
+        let mut sized = snapshot_of(&[("session:one", "one"), ("session:two", "two")]);
+        sized
+            .blocks
+            .get_mut("block:session:two")
+            .expect("the block")
+            .size = Some((120, 40));
+        assert_eq!(
+            sized.affected(&before),
+            vec!["session:two".to_string()],
+            "a block's size is its session's change"
+        );
+
+        let mut emptied = snapshot_of(&[("session:one", "one"), ("session:two", "two")]);
+        emptied
+            .models
+            .get_mut("session:one")
+            .expect("the model")
+            .windows
+            .clear();
+        assert_eq!(
+            emptied.affected(&before),
+            vec!["session:one".to_string()],
+            "a child that stops is the root session's change"
+        );
     }
 
     #[tokio::test]

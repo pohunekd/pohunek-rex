@@ -474,13 +474,22 @@ the bridge already subscribes to and never reading more than once per half
 second, and at least once every two seconds. A wake that arrives sooner than that
 is not dropped: the task waits out the rest of the half second and reads then, so
 a session event is followed by a read within one interval. A request reads the
-snapshot and never runs a read of its own; the first read happens before the
-socket opens, so even the first request finds one.
+snapshot, never runs a read of its own and never asks for one: what a client
+polls for is not news, and treating those polls as a reason to read made the
+bridge read the whole list twice a second while Rex.app was open. A request does
+ask when it missed - a block the snapshot does not know, which a read would
+find - and the first read happens before the socket opens, so even the first
+request finds one. What that costs a client that only polls is staleness: a
+change a Pohunek event announces is seen within one interval of the event, and a
+change no event announces is seen within two seconds.
 
 The clients are told from the snapshot that includes the event, never from one
 taken before it, and only when that snapshot differs from the one before. A
 refresh that found the same tree makes nobody redraw, and a client that reloads
-on a session event sees the session the event was about.
+on a session event sees the session the event was about. The event names the
+sessions that actually changed - new, gone or different - and not the rest of
+the tree: a session event carries one session id, so naming all of them made
+every window in Rex.app reload for a change it did not show.
 
 A snapshot is a moment old, and the bridge never lets that widen what a client may
 do. A write, a resize, an attach and the bytes of a keystroke all go to the
