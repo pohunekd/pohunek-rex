@@ -474,8 +474,14 @@ the bridge already subscribes to and never reading more than once per half
 second, and at least once every two seconds. A wake that arrives sooner than that
 is not dropped: the task waits out the rest of the half second and reads then, so
 a session event is followed by a read within one interval. A request reads the
-snapshot and never runs a read of its own; the first read happens before the
-socket opens, so even the first request finds one.
+snapshot, never runs a read of its own and never asks for one: what a client
+polls for is not news, and treating those polls as a reason to read made the
+bridge read the whole list twice a second while Rex.app was open. A request does
+ask when it missed - a block the snapshot does not know, which a read would
+find - and the first read happens before the socket opens, so even the first
+request finds one. What that costs a client that only polls is staleness: a
+change a Pohunek event announces is seen within one interval of the event, and a
+change no event announces is seen within two seconds.
 
 The clients are told from the snapshot that includes the event, never from one
 taken before it, and only when that snapshot differs from the one before. A

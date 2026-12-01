@@ -4517,6 +4517,43 @@ mod tests {
         refresher.abort();
     }
 
+    /// Polls are not a reason to read: five requests spread over three seconds
+    /// used to wake the refresher five times, and the whole session list with
+    /// them.
+    #[tokio::test(start_paused = true)]
+    async fn polls_do_not_make_the_bridge_read() {
+        let inner = test_inner();
+        inner.backend.refresh().await.expect("the first read");
+        let refresher = tokio::spawn(refresh_loop(inner.clone()));
+        tokio::task::yield_now().await;
+        inner
+            .backend
+            .fake_source()
+            .expect("the fake source")
+            .clear_calls();
+
+        for _ in 0..5 {
+            tokio::time::advance(Duration::from_millis(600)).await;
+            let answered = inner
+                .backend
+                .catalogue()
+                .view(|| async { Err(RexError::new("internal", "never")) })
+                .await;
+            assert!(answered.is_ok(), "the snapshot answers");
+        }
+
+        let reads = inner
+            .backend
+            .fake_source()
+            .expect("the fake source")
+            .calls("fetch");
+        assert!(
+            reads <= 1,
+            "five polls over three seconds made {reads} reads, and only the refresher's own timer may read"
+        );
+        refresher.abort();
+    }
+
     /// A read that found the same tree tells nobody: the client redraws on the
     /// events that mean something, not on every refresh tick.
     #[tokio::test(start_paused = true)]

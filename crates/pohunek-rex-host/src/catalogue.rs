@@ -108,7 +108,6 @@ pub struct Snapshot {
     models: HashMap<String, Model>,
     blocks: HashMap<String, BlockRef>,
     listed: usize,
-    built_at: Instant,
 }
 
 impl Snapshot {
@@ -149,13 +148,7 @@ impl Snapshot {
                 .collect(),
             blocks: fetched.blocks,
             listed: fetched.listed,
-            built_at: Instant::now(),
         })
-    }
-
-    /// How long ago this snapshot was read.
-    pub fn age(&self) -> Duration {
-        self.built_at.elapsed()
     }
 
     pub fn sessions(&self) -> &[Entry] {
@@ -267,21 +260,16 @@ impl Catalogue {
     }
 
     /// Ask the refresher to read the list soon.
+    ///
+    /// A Pohunek session event asks, because it is the daemon saying that the
+    /// snapshot it read before the event is out of date; and a request asks when
+    /// it missed, because the read it needs is one that finds the thing it
+    /// asked for. A request that only reads the snapshot does not ask: what a
+    /// client polls for is not news. The refresher reads at least every
+    /// `max_interval` on its own, so nothing a request could ask for waits
+    /// longer than that.
     pub fn wake(&self) {
         self.wake.notify_one();
-    }
-
-    /// A read that found the snapshot older than the interval asks for a
-    /// refresh, at most one wake per read and never more often than the daemon
-    /// is asked anyway: the interval bound is applied when the refresh starts.
-    pub fn wake_if_stale(&self) {
-        let stale = self
-            .current()
-            .map(|snapshot| snapshot.age() >= self.limits.min_interval)
-            .unwrap_or(true);
-        if stale {
-            self.wake();
-        }
     }
 
     /// Wait for a wake, or for the longest age a snapshot may reach.
@@ -361,16 +349,18 @@ impl Catalogue {
     /// The snapshot a request reads.
     ///
     /// A stored snapshot is returned at once, whatever its age: a request never
-    /// runs the refresh. Only a catalogue that has never been filled reads the
-    /// list here, once, and every request that arrives meanwhile waits for that
-    /// one read instead of starting another.
+    /// runs the refresh and never asks for one. A client polls five methods a
+    /// few times a second, and treating those polls as a reason to read made the
+    /// bridge read the whole list as fast as the interval allowed. Only a
+    /// catalogue that has never been filled reads the list here, once, and every
+    /// request that arrives meanwhile waits for that one read instead of
+    /// starting another.
     pub async fn view<F, Fut>(&self, fetch: F) -> RexResult<Arc<Snapshot>>
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = RexResult<Fetched>>,
     {
         if let Some(snapshot) = self.current() {
-            self.wake_if_stale();
             return Ok(snapshot);
         }
         let _gate = self.gate.lock().await;
@@ -508,6 +498,71 @@ mod tests {
             reordered.affected(&other).is_empty(),
             "the order a source lists sessions in is not a change"
         );
+    }
+
+    /// A request is not a reason to read: the five methods Rex.app polls would
+    /// otherwise keep the daemon reading the whole list as fast as the interval
+    /// allows.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_never_wakes_the_refresher() {
+        let limits = Limits::default();
+        let catalogue = Catalogue::new(limits.clone());
+        assert!(
+            catalogue
+                .view(|| async { Ok(fetched("session:one", "block:one")) })
+                .await
+                .is_ok(),
+            "the cold read fills the catalogue"
+        );
+
+        // Long past the interval a wake would have been allowed, and long enough
+        // for the timer to have fired: a request still asks for nothing.
+        tokio::time::advance(limits.min_interval + Duration::from_millis(1)).await;
+        let woken = tokio::time::timeout(Duration::from_millis(1), catalogue.wait()).await;
+        assert!(
+            woken.is_err(),
+            "no wake is pending after the interval passed"
+        );
+
+        let reads = AtomicUsize::new(0);
+        for _ in 0..5 {
+            catalogue
+                .view(|| async {
+                    reads.fetch_add(1, Ordering::SeqCst);
+                    Ok(fetched("session:one", "block:one"))
+                })
+                .await
+                .expect("answered from the snapshot");
+        }
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            0,
+            "five polls asked for no read"
+        );
+    }
+
+    /// The refresher reads on its own timer even when nobody asks, which is the
+    /// bound that keeps a client that only polls from waiting forever.
+    #[tokio::test(start_paused = true)]
+    async fn the_refresher_waks_itself_at_the_longest_interval() {
+        let limits = Limits::default();
+        let catalogue = Arc::new(Catalogue::new(limits.clone()));
+        let waiting = catalogue.clone();
+        let mut waiter = tokio::spawn(async move { waiting.wait().await });
+        // The timer starts when the waiter is first polled.
+        tokio::task::yield_now().await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1), &mut waiter)
+                .await
+                .is_err(),
+            "nothing woke it yet"
+        );
+
+        tokio::time::advance(limits.max_interval).await;
+        tokio::time::timeout(Duration::from_millis(1), waiter)
+            .await
+            .expect("the timer is a wake of its own")
+            .expect("the waiter did not panic");
     }
 
     #[tokio::test]
