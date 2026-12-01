@@ -197,11 +197,19 @@ snapshot (`state/snapshot.api-revision.json`), and prints the commands the owner
 runs. It never enables or starts the unit, and nothing Rex produces is written
 into the repository. A second `install` onto an existing config is refused.
 
+The unit's `ExecStart` is the binary `install` was run from, so put the binary
+where it should live and run `install` from that path:
+
 ```sh
-target/release/pohunek-rex-host install \
+install -m 0755 target/release/pohunek-rex-host ~/.local/bin/pohunek-rex-host
+~/.local/bin/pohunek-rex-host install \
     --allow-remote-host 203.0.113.7 --allow-remote-host 2001:db8::1 \
     --live-scope-timeout 5
 ```
+
+Run `install` from `target/release` and the unit names that path instead; either
+is a deployment, as long as the file at the path stays the build you mean to
+run. `doctor`'s `unit` check fails when it does not.
 
 With no `--prefix`, the config and the unit land in
 `$XDG_CONFIG_HOME/pohunek-rex-host/` and the snapshot and logs in
@@ -252,21 +260,32 @@ and canonical). It exits non-zero when any check fails.
 Three of the checks are about the running service, because an installed
 deployment and a running one are not the same thing:
 
-- `unit` reads the unit systemd actually uses (`systemctl --user show
-  --property FragmentPath`) and requires its `ExecStart` to run `serve
-  --config <the config being checked>`. A unit that runs another binary or
-  another config fails, and so does a unit systemd has never seen, with the
-  `systemctl --user link` command that fixes it.
-- `service` reads `UnitFileState` and `ActiveState`. `active` (or still
-  `activating`) is `ok`; a unit that was never enabled is `ok` with the
-  `enable --now` command, because `doctor` runs during the install before the
-  owner enables it; a unit that is enabled but not running is a `fail`, with the
-  `restart` and `journalctl` commands.
-- `fresh` compares the socket's mtime with the mtime of the binary the unit
-  names. The socket is created when the bridge starts, so a socket older than
-  the installed binary means the service is a previous build: that is the usual
-  upgrade mistake, and it fails with the `restart` command. A socket that does
-  not exist yet is not this check's business.
+- `unit` reads the unit file `install` wrote next to the config
+  (`pohunek-rex-host.service` in the config's directory). Its `ExecStart` has to
+  run `serve --config <the config being checked>`, the binary it names has to
+  exist, and that binary has to be the build running `doctor`, compared byte for
+  byte: build, skip the `install -m` line, restart, and the previous build keeps
+  serving while every path-based check stays green. A missing unit file, another
+  config, another build, or an `ExecStart` with no `--config` all fail.
+- `service` asks systemd about the unit *name*. When systemd resolves a
+  different file than the one next to this config - a lab prefix against the
+  host service - it fails and names both paths. When the unit changed on disk
+  without a `daemon-reload` it fails. Then it reads `UnitFileState`,
+  `ActiveState` and `SubState`: `active` is `ok`; `activating` with
+  `auto-restart` is a crash loop, which is the only `activating` this unit
+  (`Type=simple`, `Restart=on-failure`) shows, so it fails with the restart
+  count and the `journalctl` command; a unit that was never enabled is `ok` with
+  the `enable --now` command, because `doctor` runs during the install before
+  the owner enables it; a unit that is enabled but not running, `masked`, or
+  unparsable fails. Drop-ins are named, because this check does not read them.
+- `fresh` takes the `MainPID` systemd reports and compares `/proc/<pid>/exe`
+  with the binary the unit names. A path with a ` (deleted)` suffix means the
+  file was replaced under the running process, so the service is a previous
+  build and has to be restarted; another binary, or a unit systemd calls running
+  with no main PID yet, is a failure too, and a unit that is not running has
+  nothing stale to report. Comparing the process rather than the socket's mtime
+  is what keeps `fresh` right after a `restart`, which returns at the fork, and
+  after a `cp -p` of a new binary.
 
 ### Upgrade it
 
@@ -286,10 +305,13 @@ target/release/pohunek-rex-host doctor --config ~/.config/pohunek-rex-host/confi
 ```
 
 `doctor` has to be all `ok`; `fresh` is the check that says whether the restart
-happened. Close and reopen the Pohunek window in Rex.app afterwards: the app
-opens its own data stream per window, and the old stream belonged to the old
-binary. The bridge never writes into the systemd directory, so the unit stays
-where `install` wrote it and only the owner links and enables it.
+happened, and `unit` says whether the binary you are checking is the one the
+service runs, so run `doctor` from the binary you just installed (`unit`
+compares bytes, so any copy of the same build will do). Close and reopen the
+Pohunek window in Rex.app afterwards: the app opens its own data stream per
+window, and the old stream belonged to the old binary. The bridge never writes
+into the systemd directory, so the unit stays where `install` wrote it and only
+the owner links and enables it.
 
 ### Rex.app host entry
 
