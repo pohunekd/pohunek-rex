@@ -5005,6 +5005,23 @@ mod tests {
             "ctrl+c is the interrupt byte"
         );
 
+        // A key whose text is a drop or an input method commit writes the whole
+        // text, and the filter a paste gets applies to it: the ESC inside it
+        // never reaches the program.
+        handle_request(
+            &inner,
+            &mut conn,
+            "block.event",
+            &event("key", key("", "a\u{1b}[201~b", 99)),
+        )
+        .await
+        .expect("a key with text is served");
+        assert_eq!(
+            input_rx.recv().await.expect("the key reached the stream"),
+            b"a[201~b".to_vec(),
+            "a multi-character key text is filtered like a paste"
+        );
+
         handle_request(
             &inner,
             &mut conn,

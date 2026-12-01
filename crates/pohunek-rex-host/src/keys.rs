@@ -370,12 +370,16 @@ pub fn encode(event: &KeyEvent, modes: &TerminalModes) -> Vec<u8> {
     }
 
     // Everything else types its text, and a control modifier turns that text
-    // into a control byte. A text of more than one character is a composition
-    // result, and it goes in whole. The modifiers the client consumed to
-    // produce the text do not apply to it again.
+    // into a control byte. A text of more than one character is not a keystroke
+    // but text somebody else chose, such as a composition result, a drop or an
+    // input method commit, so it takes the paste path: every character is typed,
+    // and the filter and the bracketed-paste framing a `paste` event gets apply
+    // to it, so a control byte cannot reach the program as a key where it would
+    // not as a paste. The modifiers the client consumed to produce the text do
+    // not apply to it again.
     let text_mods = event.text_mods();
     if !text_mods.ctrl() && !text_mods.alt() && event.text.chars().count() > 1 {
-        return event.text.clone().into_bytes();
+        return paste(&event.text, modes);
     }
     match typed(event) {
         Some(character) => encode_character(
@@ -894,6 +898,47 @@ mod tests {
             bytes(&event("key_e", "", "\u{103}\u{107}", Some('e')), &modes),
             "\u{103}\u{107}".as_bytes()
         );
+    }
+
+    /// A key whose text is more than one character is text, not a keystroke.
+    ///
+    /// A composition result, a drop or an input method commit arrives as one
+    /// `key` event carrying the whole text, so the key takes the paste path:
+    /// every character is typed, and the filter and the bracketed-paste framing
+    /// a `paste` event gets apply to it too. A control byte in the text must not
+    /// reach the program through a key where a paste would lose it.
+    #[test]
+    fn a_multi_character_key_text_goes_through_the_paste_filter() {
+        let bracketed = TerminalModes::default().with_bracketed_paste(true);
+        let smuggled = event("key_e", "", "a\u{1b}[201~b", Some('e'));
+        assert_eq!(
+            bytes(&smuggled, &bracketed),
+            b"\x1b[200~a[201~b\x1b[201~".to_vec(),
+            "the ESC in a key's text goes, exactly as it does in a paste"
+        );
+        assert_eq!(
+            bytes(&smuggled, &TerminalModes::default()),
+            b"a[201~b".to_vec(),
+            "without bracketed paste the same filter applies"
+        );
+
+        // The whole text goes in, and it is the very bytes a paste of it would
+        // write, whichever modes the program asked for.
+        for text in ["\u{103}\u{107}", "one\ntwo", "a\tb\rc"] {
+            assert_eq!(
+                bytes(&event("key_e", "", text, Some('e')), &bracketed),
+                paste(text, &bracketed),
+                "a key of {text} in bracketed modes"
+            );
+            assert_eq!(
+                bytes(
+                    &event("key_e", "", text, Some('e')),
+                    &TerminalModes::default()
+                ),
+                paste(text, &TerminalModes::default()),
+                "a key of {text} in plain modes"
+            );
+        }
     }
 
     /// A program that turns on application cursor keys gets the SS3 form; with
