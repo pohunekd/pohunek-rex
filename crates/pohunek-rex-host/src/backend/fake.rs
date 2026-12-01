@@ -124,6 +124,17 @@ impl Fake {
         self.added.lock().expect("fake added").push((model, block));
     }
 
+    /// Rename a session a test added, so a test can watch what the bridge does
+    /// when a session changes without the tree growing.
+    #[cfg(test)]
+    pub fn rename(&self, session_id: &str, label: &str) {
+        for (model, _) in self.added.lock().expect("fake added").iter_mut() {
+            if model.id == session_id {
+                model.label = label.to_string();
+            }
+        }
+    }
+
     /// Forget the calls counted so far.
     #[cfg(test)]
     pub fn clear_calls(&self) {

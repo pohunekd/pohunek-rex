@@ -480,7 +480,10 @@ socket opens, so even the first request finds one.
 The clients are told from the snapshot that includes the event, never from one
 taken before it, and only when that snapshot differs from the one before. A
 refresh that found the same tree makes nobody redraw, and a client that reloads
-on a session event sees the session the event was about.
+on a session event sees the session the event was about. The event names the
+sessions that actually changed - new, gone or different - and not the rest of
+the tree: a session event carries one session id, so naming all of them made
+every window in Rex.app reload for a change it did not show.
 
 A snapshot is a moment old, and the bridge never lets that widen what a client may
 do. A write, a resize, an attach and the bytes of a keystroke all go to the

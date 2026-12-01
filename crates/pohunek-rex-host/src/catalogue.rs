@@ -197,6 +197,28 @@ impl Snapshot {
             && self.blocks == other.blocks
     }
 
+    /// The sessions this snapshot does not hold as the other one did.
+    ///
+    /// A refresh that found a session new, changed or gone is the only reason
+    /// to tell a client about it, and the protocol's session event names one
+    /// session: naming every session makes every window redraw for a change it
+    /// does not show. A session that only moved in the list is not a change.
+    pub fn affected(&self, other: &Snapshot) -> Vec<String> {
+        let mut affected: Vec<String> = Vec::new();
+        for entry in &self.sessions {
+            match other.sessions.iter().find(|old| old.id == entry.id) {
+                Some(old) if old == entry => {}
+                _ => affected.push(entry.id.clone()),
+            }
+        }
+        for old in &other.sessions {
+            if !self.sessions.iter().any(|entry| entry.id == old.id) {
+                affected.push(old.id.clone());
+            }
+        }
+        affected
+    }
+
     /// How many sessions the source listed for this snapshot.
     pub fn listed(&self) -> usize {
         self.listed
@@ -211,6 +233,8 @@ pub struct Refreshed {
     /// Whether it differs from the one it replaced, which is the only reason to
     /// tell the clients that the tree changed.
     pub changed: bool,
+    /// The sessions that differ, which are the sessions an event names.
+    pub affected: Vec<String>,
 }
 
 /// The stored snapshot, and the rules of keeping it.
@@ -313,12 +337,25 @@ impl Catalogue {
         }
         let previous = self.current();
         let snapshot = Arc::new(Snapshot::build(fetch().await?, &self.limits)?);
-        let changed = previous
-            .as_ref()
-            .map(|previous| !snapshot.same_as(previous))
-            .unwrap_or(true);
+        let (changed, affected) = match previous.as_deref() {
+            Some(previous) if snapshot.same_as(previous) => (false, Vec::new()),
+            Some(previous) => (true, snapshot.affected(previous)),
+            // The first read has no predecessor, so every session is news.
+            None => (
+                true,
+                snapshot
+                    .sessions()
+                    .iter()
+                    .map(|entry| entry.id.clone())
+                    .collect(),
+            ),
+        };
         *self.current.write().expect("catalogue") = Some(snapshot.clone());
-        Ok(Some(Refreshed { snapshot, changed }))
+        Ok(Some(Refreshed {
+            snapshot,
+            changed,
+            affected,
+        }))
     }
 
     /// The snapshot a request reads.
@@ -395,6 +432,82 @@ mod tests {
             )]),
             listed: 7,
         }
+    }
+
+    /// A snapshot of the given `(session id, label)` pairs, the shape the two
+    /// reads of a refresh are compared in.
+    fn snapshot_of(entries: &[(&str, &str)]) -> Snapshot {
+        let sessions: Vec<Entry> = entries
+            .iter()
+            .map(|(id, label)| Entry {
+                id: (*id).to_string(),
+                label: (*label).to_string(),
+            })
+            .collect();
+        let models: Vec<Model> = entries
+            .iter()
+            .map(|(id, _)| model(id, &format!("block:{id}")))
+            .collect();
+        let blocks: HashMap<String, BlockRef> = entries
+            .iter()
+            .map(|(id, _)| {
+                let block_id = format!("block:{id}");
+                (
+                    block_id.clone(),
+                    BlockRef {
+                        pohunek_id: format!("pohunek:{id}"),
+                        session_id: (*id).to_string(),
+                        size: Some((80, 24)),
+                    },
+                )
+            })
+            .collect();
+        Snapshot::build(
+            Fetched {
+                sessions,
+                models,
+                blocks,
+                listed: entries.len(),
+            },
+            &Limits::default(),
+        )
+        .expect("a snapshot")
+    }
+
+    /// The event names the sessions that changed, not the whole tree: one rename
+    /// must not make every window redraw.
+    #[test]
+    fn the_difference_names_only_the_sessions_that_changed() {
+        let before = snapshot_of(&[("session:one", "one"), ("session:two", "two")]);
+
+        assert!(
+            before.affected(&before).is_empty(),
+            "the same tree changed nothing"
+        );
+
+        let renamed = snapshot_of(&[("session:one", "one"), ("session:two", "renamed")]);
+        assert_eq!(renamed.affected(&before), vec!["session:two".to_string()]);
+
+        let added = snapshot_of(&[
+            ("session:one", "one"),
+            ("session:two", "two"),
+            ("session:three", "three"),
+        ]);
+        assert_eq!(added.affected(&before), vec!["session:three".to_string()]);
+
+        let removed = snapshot_of(&[("session:one", "one")]);
+        assert_eq!(
+            removed.affected(&before),
+            vec!["session:two".to_string()],
+            "a session that is gone is named too, or the client keeps showing it"
+        );
+
+        let reordered = snapshot_of(&[("session:two", "two"), ("session:one", "one")]);
+        let other = snapshot_of(&[("session:one", "one"), ("session:two", "two")]);
+        assert!(
+            reordered.affected(&other).is_empty(),
+            "the order a source lists sessions in is not a change"
+        );
     }
 
     #[tokio::test]
