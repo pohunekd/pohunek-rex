@@ -349,7 +349,7 @@ that says what to do instead, because Rex.app shows it.
 | `block.method` `resize` | Served: resizes the Pohunek session and announces the new size on every open data stream of the block. |
 | `block.method` `ports` | `{"status": "unsupported", "ports": [], "processes": []}`: the bridge cannot read the listening sockets of a Pohunek session, and the schema has a value for that. |
 | `block.event` `focus` | A no-op. |
-| `block.event` `key`, `paste` | Served: the event is encoded into the bytes a terminal writes and goes into the session through this client's own data stream, which typing needs (a `session.input` write would append a carriage return and submit the line). Cursor and function keys follow the program's own modes (application cursor keys), a paste is bracketed when the program asked for it and always has its control characters removed, and a released key writes nothing. A key whose text is more than one character types the whole text through that same paste path. |
+| `block.event` `key`, `paste` | Served: the event is encoded into the bytes a terminal writes and goes into the session through this client's own data stream, which typing needs (a `session.input` write would append a carriage return and submit the line). Cursor and function keys follow the program's own modes (application cursor keys), a paste is bracketed when the program asked for it and always has its control characters removed, and a released key writes nothing. A key whose text is more than one character has its control characters removed the same way, and is not bracketed. |
 | `block.event` `mouse`, `wheel` | Served only while the program asks for mouse reporting (`ESC [ ? 1000 h` and friends); otherwise the click is the client's own selection and nothing is written. SGR, urxvt and the three-byte encoding are followed; only a vertical wheel is encoded. |
 | `client.key` | Served: it is the path a Rex client types on, because a key binding may take the key first. The bridge has no scripts and no configuration file, so no binding exists and every key goes straight to the block, encoded exactly as a `key` event of `block.event` would be, and answered with `handled: false`. A key that is still part of a composition (a dead key or an input method preedit) writes nothing, and only the last key of a sequence reaches the block. |
 | `session.focus_window`, `session.focus_block` | Answered locally: the bridge keeps no focus of its own, so it remembers the window for that client's `session.view` and returns the session's revision. |
@@ -443,9 +443,14 @@ it: no ESC and no control character other than tab, newline and carriage return,
 which means a pasted `ESC [ 201 ~` cannot end the paste early and turn the rest
 of itself into typed commands. A key event whose text is more than one character
 is text somebody else chose too (a composition result, a drop or an input method
-commit), so it goes through the very same path: every character is typed, and the
-same filter and bracketed-paste framing apply, whichever of `block.event` `key`
-and `client.key` carried it. Each stream follows the program's modes in its own
+commit), so the same filter applies to it, whichever of `block.event` `key` and
+`client.key` carried it: every character is typed and its control characters go.
+It is not wrapped in the bracketed-paste markers, even while the program asks for
+bracketed pastes: a terminal types a commit as text and does not bracket it, and
+a program would otherwise treat every committed word as a paste. The filter
+covers the multi-character text an unmodified key carries; a single-character
+text, and a multi-character text with ctrl or alt, are keystrokes and keep their
+own encoding. Each stream follows the program's modes in its own
 tracker, because two streams of one block interleave their bytes, and a key is
 encoded with the tracker of the stream its bytes travel on: another client's
 stream opening or ending on the same block changes nothing about it. The

@@ -4076,6 +4076,12 @@ mod tests {
             (typed("key_c", "ctrl", "", 99), vec![0x03]),
             (typed("enter", "", "\r", 13), b"\r".to_vec()),
             (typed("arrow_up", "", "", 0), b"\x1b[A".to_vec()),
+            // A multi-character text is filtered on this path too, so the
+            // binding path is not covered only through the shared encoder.
+            (
+                typed("key_e", "", "a\u{1b}[201~b", 101),
+                b"a[201~b".to_vec(),
+            ),
         ] {
             let answer = handle_request(&inner, &mut conn, "client.key", &payload)
                 .await
@@ -4652,45 +4658,64 @@ mod tests {
             Arc::new(Mutex::new(TerminalModes::default())),
         );
 
-        let key = json!({
-            "key": "key_a",
-            "mods": "alt",
-            "consumed_mods": "",
-            "text": "a",
-            "unshifted_codepoint": 97,
-            "composing": false,
-            "action": "press",
-        });
+        // The same for a key whose text is more than one character: it is text,
+        // not a keystroke, so both paths filter it and write the same bytes.
+        for (payload, expected) in [
+            (
+                json!({
+                    "key": "key_a",
+                    "mods": "alt",
+                    "consumed_mods": "",
+                    "text": "a",
+                    "unshifted_codepoint": 97,
+                    "composing": false,
+                    "action": "press",
+                }),
+                b"\x1ba".to_vec(),
+            ),
+            (
+                json!({
+                    "key": "key_e",
+                    "mods": "",
+                    "consumed_mods": "",
+                    "text": "a\u{1b}[201~b",
+                    "unshifted_codepoint": 101,
+                    "composing": false,
+                    "action": "press",
+                }),
+                b"a[201~b".to_vec(),
+            ),
+        ] {
+            handle_request(
+                &inner,
+                &mut conn,
+                "block.event",
+                &json!({
+                    "session_id": session_id,
+                    "block_id": block_id,
+                    "event": { "type": "key", "payload": payload.clone() },
+                }),
+            )
+            .await
+            .expect("a key block event is served");
+            let from_event = input_rx.recv().await.expect("the key reached the stream");
 
-        handle_request(
-            &inner,
-            &mut conn,
-            "block.event",
-            &json!({
-                "session_id": session_id,
-                "block_id": block_id,
-                "event": { "type": "key", "payload": key.clone() },
-            }),
-        )
-        .await
-        .expect("a key block event is served");
-        let from_event = input_rx.recv().await.expect("the key reached the stream");
+            handle_request(
+                &inner,
+                &mut conn,
+                "client.key",
+                &json!({ "session_id": session_id, "block_id": block_id, "key": payload }),
+            )
+            .await
+            .expect("a typed key is served");
+            let from_binding = input_rx.recv().await.expect("the key reached the stream");
 
-        handle_request(
-            &inner,
-            &mut conn,
-            "client.key",
-            &json!({ "session_id": session_id, "block_id": block_id, "key": key }),
-        )
-        .await
-        .expect("a typed key is served");
-        let from_binding = input_rx.recv().await.expect("the key reached the stream");
-
-        assert_eq!(from_event, b"\x1ba".to_vec());
-        assert_eq!(
-            from_binding, from_event,
-            "both paths have to type the same bytes"
-        );
+            assert_eq!(from_event, expected);
+            assert_eq!(
+                from_binding, from_event,
+                "both paths have to type the same bytes"
+            );
+        }
     }
 
     /// A key that is still part of a composition is not a keystroke yet.
@@ -5005,9 +5030,8 @@ mod tests {
             "ctrl+c is the interrupt byte"
         );
 
-        // A key whose text is a drop or an input method commit writes the whole
-        // text, and the filter a paste gets applies to it: the ESC inside it
-        // never reaches the program.
+        // A key whose text is a drop or an input method commit writes the
+        // filtered text: the ESC inside it never reaches the program.
         handle_request(
             &inner,
             &mut conn,
@@ -5034,6 +5058,37 @@ mod tests {
             input_rx.recv().await.expect("the paste reached the stream"),
             b"hi\rthere".to_vec(),
             "without bracketed paste a newline is a carriage return"
+        );
+
+        // With bracketed pastes on, a paste is framed and a multi-character key
+        // text is not: a terminal types an input method commit as text, so no
+        // program may read a commit as a paste.
+        modes.lock().expect("modes").feed(b"\x1b[?2004h");
+        handle_request(
+            &inner,
+            &mut conn,
+            "block.event",
+            &event("paste", json!({ "text": "hi" })),
+        )
+        .await
+        .expect("a bracketed paste is served");
+        assert_eq!(
+            input_rx.recv().await.expect("the paste reached the stream"),
+            b"\x1b[200~hi\x1b[201~".to_vec(),
+            "the program asked for bracketed pastes, so a paste is framed"
+        );
+        handle_request(
+            &inner,
+            &mut conn,
+            "block.event",
+            &event("key", key("", "\u{103}\u{107}", 101)),
+        )
+        .await
+        .expect("a key with text is served");
+        assert_eq!(
+            input_rx.recv().await.expect("the key reached the stream"),
+            "\u{103}\u{107}".as_bytes().to_vec(),
+            "a composition result is typed unbracketed"
         );
 
         // The program has not asked for mouse reporting, so the click is the
