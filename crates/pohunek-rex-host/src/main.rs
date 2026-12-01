@@ -20,7 +20,9 @@ mod ghostsnap;
 mod help;
 mod ids;
 mod install;
+mod keys;
 mod log;
+mod modes;
 mod probe;
 mod stream;
 

@@ -249,7 +249,7 @@ fn methods() -> Vec<Value> {
         ),
         method(
             "block.event",
-            "Send an input event to a block. A `focus` event is answered as a no-op; key, paste, mouse and wheel events are refused, because the bridge cannot turn them into terminal input.",
+            "Send an input event to a block. A `focus` event is answered as a no-op. A `key` event is encoded into the bytes a program reads, following the terminal state the program asked for (application cursor keys, keypad, bracketed paste), and a `paste` event is written with the bracketed-paste markers when the program turned them on. `mouse` and `wheel` events reach the program only while it asks for mouse reporting; otherwise the click belongs to the client. The bytes go into the session through the same path a byte of `com.superlogical.terminal.write` takes.",
             json!({
                 "type": "object",
                 "properties": {

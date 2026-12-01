@@ -40,6 +40,8 @@ use crate::backend::pohunek::Pohunek;
 use crate::backend::{fake, Backend, Model, RexError, RexResult, Source, TERMINAL_CREATOR};
 use crate::ghostsnap::Snapshot;
 use crate::help;
+use crate::keys;
+use crate::modes::TerminalModes;
 use crate::stream::SequenceState;
 
 /// The control subprotocol of the Rex host protocol.
@@ -91,6 +93,10 @@ pub struct Inner {
     sizes: Mutex<HashMap<String, (u16, u16, u64)>>,
     /// The next stamp for `sizes`.
     size_stamp: AtomicU64,
+    /// The terminal modes each block's program asked for, followed from the
+    /// bytes the bridge forwards. One entry per block: the modes belong to the
+    /// PTY, and every stream of the block shows the same program.
+    terminals: Mutex<HashMap<String, TerminalModes>>,
     connections: AtomicU64,
     subscribers: Mutex<Vec<mpsc::Sender<Value>>>,
     /// The revision of the tree, shared by `session.view` and the
@@ -329,6 +335,26 @@ impl Inner {
             .map(|(columns, rows, _)| (*columns, *rows))
     }
 
+    /// Follow the terminal modes in the bytes the terminal will read.
+    fn feed_terminal(&self, block_id: &str, bytes: &[u8]) {
+        self.terminals
+            .lock()
+            .expect("terminals")
+            .entry(block_id.to_string())
+            .or_default()
+            .feed(bytes);
+    }
+
+    /// The terminal modes a block's program asked for.
+    fn terminal_modes(&self, block_id: &str) -> TerminalModes {
+        self.terminals
+            .lock()
+            .expect("terminals")
+            .get(block_id)
+            .copied()
+            .unwrap_or_default()
+    }
+
     /// Mint a ticket, dropping the expired ones first so an unused
     /// `data.connect` does not grow the map forever.
     fn issue_ticket(&self, ticket: Ticket) -> Result<[u8; 16]> {
@@ -409,6 +435,7 @@ pub async fn run(options: Options) -> Result<()> {
         resizes: Mutex::new(ResizeSlots::default()),
         sizes: Mutex::new(HashMap::new()),
         size_stamp: AtomicU64::new(0),
+        terminals: Mutex::new(HashMap::new()),
         connections: AtomicU64::new(0),
         subscribers: Mutex::new(Vec::new()),
         revision: Mutex::new(revision),
@@ -1369,17 +1396,7 @@ async fn block_method(
     match method {
         "write" => {
             let data = args.get("data").and_then(Value::as_str).unwrap_or("");
-            if let Some(input) = inner.input(&conn.client_id, block_id) {
-                input
-                    .send(data.as_bytes().to_vec())
-                    .await
-                    .map_err(|_| RexError::new("conflict", "the block's data stream is gone"))?;
-                return Ok(json!({ "bytes_written": data.len() }));
-            }
-            let written = inner
-                .backend
-                .write_without_stream(session_id, block_id, data.as_bytes())
-                .await?;
+            let written = write_input(inner, conn, session_id, block_id, data.as_bytes()).await?;
             Ok(json!({ "bytes_written": written }))
         }
         "resize" => {
@@ -1790,7 +1807,9 @@ async fn data_connection(
     }
 
     // The snapshot first, cut at its FINISH record, then the resize the stream
-    // starts with.
+    // starts with. Its mode sequences are what the stream opens with, so the
+    // tracker sees them once per open.
+    inner.feed_terminal(&ticket.block_id, &inner.snapshot);
     if sink
         .send(Message::Binary(inner.snapshot.clone().into()))
         .await
@@ -1991,6 +2010,10 @@ async fn pump_pohunek<R, C, S>(
                             break;
                         }
                         vt.feed(chunk);
+                        // The program's own modes change what the next key
+                        // event encodes, so they are followed from the same
+                        // bytes the client sees.
+                        inner.feed_terminal(block_id, chunk);
                         if !flush_resizes(&mut sink, &mut vt, &mut pending, last_chunk, false).await {
                             break;
                         }
@@ -2324,16 +2347,93 @@ async fn block_event(inner: &Arc<Inner>, conn: &mut Conn, payload: &Value) -> Re
     );
     require_attach(conn, &session_id)?;
     inner.backend.ensure_block(&session_id, &block_id).await?;
+    let inner_payload = event.get("payload").cloned().unwrap_or_else(|| json!({}));
     match kind {
         "focus" => Ok(json!({})),
-        // The kinds a client may send that the bridge cannot turn into
-        // terminal bytes.
-        "key" | "paste" | "mouse" | "wheel" => Err(refusal("block.event")),
+        // The input kinds are encoded into the bytes a program reads and go
+        // into the session through the same path a typed byte takes.
+        "key" => {
+            let key = keys::KeyEvent::parse(&inner_payload)
+                .map_err(|message| RexError::new("bad_request", message))?;
+            let modes = inner.terminal_modes(&block_id);
+            let bytes = keys::encode(&key, &modes);
+            write_input(inner, conn, &session_id, &block_id, &bytes).await?;
+            Ok(json!({}))
+        }
+        "paste" => {
+            let text = inner_payload
+                .get("text")
+                .and_then(Value::as_str)
+                .ok_or_else(|| RexError::new("bad_request", "a paste event needs its text"))?;
+            let modes = inner.terminal_modes(&block_id);
+            let bytes = keys::paste(text, &modes);
+            write_input(inner, conn, &session_id, &block_id, &bytes).await?;
+            Ok(json!({}))
+        }
+        // A mouse or wheel event reaches the program only when it asked for
+        // mouse reporting; otherwise the click belongs to the client.
+        "mouse" => {
+            let modes = inner.terminal_modes(&block_id);
+            let bytes = keys::mouse(&inner_payload, &modes)
+                .map_err(|message| RexError::new("bad_request", message))?;
+            write_input(inner, conn, &session_id, &block_id, &bytes).await?;
+            Ok(json!({}))
+        }
+        "wheel" => {
+            let modes = inner.terminal_modes(&block_id);
+            let bytes = keys::wheel(&inner_payload, &modes)
+                .map_err(|message| RexError::new("bad_request", message))?;
+            write_input(inner, conn, &session_id, &block_id, &bytes).await?;
+            Ok(json!({}))
+        }
         _ => Err(RexError::new(
             "bad_request",
             format!("the bridge does not know the event type {kind}"),
         )),
     }
+}
+
+/// Write bytes into a block's terminal, the way a key reaches a program.
+///
+/// The bytes go through the block's own data stream when this client has one,
+/// which is the same path a byte of `block.method write` takes, so the session
+/// sees one ordered input stream. Without a stream the session's input method
+/// carries them, exactly as `pohunek attach` would.
+async fn write_input(
+    inner: &Arc<Inner>,
+    conn: &Conn,
+    session_id: &str,
+    block_id: &str,
+    bytes: &[u8],
+) -> RexResult<usize> {
+    if bytes.is_empty() {
+        return Ok(0);
+    }
+    if let Some(input) = inner.input(&conn.client_id, block_id) {
+        input
+            .send(bytes.to_vec())
+            .await
+            .map_err(|_| RexError::new("conflict", "the block's data stream is gone"))?;
+        tracing::debug!(
+            event = "block.input",
+            block_id,
+            bytes = bytes.len(),
+            "input written to the data stream"
+        );
+        return Ok(bytes.len());
+    }
+    let written = inner
+        .backend
+        .write_without_stream(session_id, block_id, bytes)
+        .await?;
+    tracing::debug!(
+        event = "block.input",
+        block_id,
+        bytes = written,
+        stream = false,
+        "input written to the session"
+    );
+    Ok(written)
 }
 
 /// The keymap the bridge offers: none.
@@ -2825,6 +2925,7 @@ mod tests {
             resizes: Mutex::new(ResizeSlots::default()),
             sizes: Mutex::new(HashMap::new()),
             size_stamp: AtomicU64::new(0),
+            terminals: Mutex::new(HashMap::new()),
             connections: AtomicU64::new(0),
             subscribers: Mutex::new(Vec::new()),
             revision: Mutex::new(0),
@@ -3507,10 +3608,12 @@ mod tests {
         );
     }
 
-    /// `block.event` answers focus as a no-op and refuses the input kinds with
-    /// the key-input message; it never writes into the terminal.
+    /// A focus event is a no-op, and the input events are encoded into the
+    /// bytes a program reads: a key types, a paste is bracketed only when the
+    /// program asked for it, and a mouse event reaches the program only when it
+    /// asked for mouse reporting.
     #[tokio::test]
-    async fn block_events_answer_focus_and_refuse_input() {
+    async fn block_events_answer_focus_and_encode_input() {
         let inner = test_inner();
         let session_id = inner.backend.sessions().await.expect("sessions")[0]
             .id
@@ -3531,6 +3634,10 @@ mod tests {
                 "event": { "type": kind, "payload": payload },
             })
         };
+        // The bytes a data stream would carry for this client.
+        let (input, mut input_rx) = mpsc::channel::<Vec<u8>>(8);
+        inner.bind_input(&conn.client_id, 1, &block_id, input);
+
         let focused = handle_request(
             &inner,
             &mut conn,
@@ -3540,13 +3647,98 @@ mod tests {
         .await
         .expect("a focus event is a no-op");
         assert_eq!(focused, json!({}));
-        for kind in ["key", "paste", "mouse", "wheel"] {
-            let error = handle_request(&inner, &mut conn, "block.event", &event(kind, json!({})))
-                .await
-                .expect_err("an input event is refused");
-            assert_eq!(error.code, "refused", "{kind}");
-            assert!(error.message.contains("terminal input"), "{kind}");
+
+        let key = |mods: &str, text: &str, unshifted: i64| {
+            json!({
+                "key": "key_c",
+                "mods": mods,
+                "consumed_mods": "",
+                "text": text,
+                "unshifted_codepoint": unshifted,
+                "composing": false,
+                "action": "press",
+            })
+        };
+        assert_eq!(
+            handle_request(
+                &inner,
+                &mut conn,
+                "block.event",
+                &event("key", key("ctrl", "", 99))
+            )
+            .await
+            .expect("a key is served"),
+            json!({})
+        );
+        assert_eq!(
+            input_rx.recv().await.expect("the key reached the stream"),
+            vec![0x03],
+            "ctrl+c is the interrupt byte"
+        );
+
+        handle_request(
+            &inner,
+            &mut conn,
+            "block.event",
+            &event("paste", json!({ "text": "hi\nthere" })),
+        )
+        .await
+        .expect("a paste is served");
+        assert_eq!(
+            input_rx.recv().await.expect("the paste reached the stream"),
+            b"hi\rthere".to_vec(),
+            "without bracketed paste a newline is a carriage return"
+        );
+
+        // The program has not asked for mouse reporting, so the click is the
+        // client's own and nothing reaches the program.
+        for kind in ["mouse", "wheel"] {
+            handle_request(
+                &inner,
+                &mut conn,
+                "block.event",
+                &event(
+                    kind,
+                    json!({ "action": "press", "button": "left", "x": 1, "y": 1, "delta_y": 1 }),
+                ),
+            )
+            .await
+            .expect("a mouse event is served");
+            assert!(
+                input_rx.try_recv().is_err(),
+                "{kind} must write nothing while mouse reporting is off"
+            );
         }
+
+        // Once the program asks for it, the same click is encoded.
+        inner.feed_terminal(&block_id, b"\x1b[?1000h\x1b[?1006h");
+        handle_request(
+            &inner,
+            &mut conn,
+            "block.event",
+            &event(
+                "mouse",
+                json!({ "action": "press", "button": "left", "x": 5, "y": 3 }),
+            ),
+        )
+        .await
+        .expect("a mouse event is served");
+        assert_eq!(
+            input_rx.recv().await.expect("the click reached the stream"),
+            b"\x1b[<0;6;4M".to_vec(),
+            "the SGR form the reference block wrote"
+        );
+
+        // A malformed event is a bad request rather than a wrong byte.
+        let bad = handle_request(
+            &inner,
+            &mut conn,
+            "block.event",
+            &event("key", json!({ "mods": "ctrl" })),
+        )
+        .await
+        .expect_err("a key event without its key is refused");
+        assert_eq!(bad.code, "bad_request");
         assert!(
             handle_request(
                 &inner,
