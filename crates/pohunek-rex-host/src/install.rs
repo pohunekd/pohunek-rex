@@ -107,6 +107,7 @@ pub async fn run(options: Options) -> Result<()> {
         live_scope_timeout_secs: options.live_scope_timeout_secs,
         pohunek_socket: options.pohunek_socket.clone(),
         fake: options.fake,
+        log_level: config::LOG_LEVEL_INFO.to_owned(),
     };
     config
         .validate()

@@ -16,7 +16,7 @@ use pohunek_client::protocol::{
 use pohunek_client::{attach_raw_local_with_options, Client, ClientOptions, OriginSource};
 use serde_json::{json, Value};
 
-use super::{Entry, Model, RexError, RexResult, Source, Window, TERMINAL_CREATOR};
+use super::{no_ports, Entry, Model, RexError, RexResult, Source, Window, TERMINAL_CREATOR};
 
 /// The size a block reports when the daemon cannot tell.
 const DEFAULT_SIZE: (u16, u16) = (80, 24);
@@ -214,6 +214,9 @@ impl Pohunek {
             "pwd" => Ok(json!({})),
             "program_status" => Ok(json!({ "records": [] })),
             "process" => Ok(json!({ "child": Value::Null, "foreground": Value::Null })),
+            // The bridge cannot read the listening sockets of the programs in a
+            // Pohunek session, and the schema has a value for exactly that.
+            "ports" => Ok(no_ports()),
             "set_theme" => Ok(json!({})),
             "size" => {
                 let (columns, rows) = block.size.unwrap_or(DEFAULT_SIZE);

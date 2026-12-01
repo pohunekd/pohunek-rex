@@ -29,7 +29,7 @@ use hyper_util::rt::TokioIo;
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 use tokio_tungstenite::tungstenite::Message;
@@ -40,6 +40,7 @@ use crate::backend::pohunek::Pohunek;
 use crate::backend::{fake, Backend, Model, RexError, RexResult, Source, TERMINAL_CREATOR};
 use crate::ghostsnap::Snapshot;
 use crate::help;
+use crate::stream::SequenceState;
 
 /// The control subprotocol of the Rex host protocol.
 const CONTROL_SUBPROTOCOL: &str = "rex.control.v1";
@@ -67,6 +68,8 @@ pub struct Options {
     pub allow_remote_hosts: Vec<IpAddr>,
     /// The bound on the live-session-scope check of one connection.
     pub live_scope_timeout: Duration,
+    /// How much the bridge log records, as `log_level` in the config.
+    pub log_level: String,
 }
 
 /// The state every connection shares.
@@ -78,6 +81,16 @@ pub struct Inner {
     /// One input sender per data connection, keyed by the control client that
     /// minted its ticket. A connection clears only its own entry.
     inputs: Mutex<InputSlots>,
+    /// One resize announcer per open data connection, keyed by the connection
+    /// number and filtered by block, so a resize reaches every stream that
+    /// shows the block.
+    resizes: Mutex<ResizeSlots>,
+    /// The size each block was last resized to by this bridge, with a stamp, so
+    /// a stream that opened while a resize was in flight can see that its
+    /// opening message is already out of date.
+    sizes: Mutex<HashMap<String, (u16, u16, u64)>>,
+    /// The next stamp for `sizes`.
+    size_stamp: AtomicU64,
     connections: AtomicU64,
     subscribers: Mutex<Vec<mpsc::Sender<Value>>>,
     /// The revision of the tree, shared by `session.view` and the
@@ -156,6 +169,55 @@ impl InputSlots {
     }
 }
 
+/// One open data connection that a resize can be announced on.
+struct ResizeSlot {
+    block_id: String,
+    /// The channel nonce of that stream, so the message is recognisable as the
+    /// bridge's and not as something a program printed.
+    nonce: u64,
+    /// The size that stream still has to draw, if it is behind.
+    ///
+    /// A `watch` channel and not a queue: a stream that has not written the
+    /// previous message yet gets the newest size in its place, so a fast drag
+    /// never leaves it drawing a size that is two steps old, and a slow stream
+    /// never drops the newest size the way a full queue does.
+    sender: watch::Sender<Option<Vec<u8>>>,
+}
+
+/// Where a new terminal size goes: every open data connection that shows the
+/// block, each with its own stream nonce.
+///
+/// One Pohunek session can be shown by more than one Rex client, and the PTY is
+/// shared, so all of them follow the size that was just applied instead of only
+/// the client that asked.
+#[derive(Default)]
+struct ResizeSlots {
+    slots: HashMap<u64, ResizeSlot>,
+}
+
+impl ResizeSlots {
+    fn bind(
+        &mut self,
+        connection: u64,
+        block_id: &str,
+        nonce: u64,
+        sender: watch::Sender<Option<Vec<u8>>>,
+    ) {
+        self.slots.insert(
+            connection,
+            ResizeSlot {
+                block_id: block_id.to_string(),
+                nonce,
+                sender,
+            },
+        );
+    }
+
+    fn release(&mut self, connection: u64) {
+        self.slots.remove(&connection);
+    }
+}
+
 impl Inner {
     fn next_connection(&self) -> u64 {
         self.connections.fetch_add(1, Ordering::Relaxed) + 1
@@ -187,6 +249,84 @@ impl Inner {
     /// The sender one control client holds for a block.
     fn input(&self, owner: &str, block_id: &str) -> Option<mpsc::Sender<Vec<u8>>> {
         self.inputs.lock().expect("inputs").get(owner, block_id)
+    }
+
+    /// Register where a data connection of one block takes a resize.
+    fn bind_resize(
+        &self,
+        connection: u64,
+        block_id: &str,
+        nonce: u64,
+        sender: watch::Sender<Option<Vec<u8>>>,
+    ) {
+        self.resizes
+            .lock()
+            .expect("resizes")
+            .bind(connection, block_id, nonce, sender);
+    }
+
+    /// Drop the announcer of one data connection.
+    ///
+    /// The remembered size of the block stays: a stream that is opening at this
+    /// moment already holds its stamp but has no slot yet, so it is not counted
+    /// as a watcher and must still find the size that landed in that window.
+    /// The map grows with the blocks the bridge touched, not with the streams.
+    fn release_resize(&self, connection: u64) {
+        self.resizes.lock().expect("resizes").release(connection);
+    }
+
+    /// Announce a terminal size on every data stream that shows the block.
+    ///
+    /// The Rex terminal stream carries one `resize` message right after the
+    /// snapshot and another each time the size changes. Without the second
+    /// kind a client keeps drawing the grid it opened with, which is what made
+    /// Rex.app show a narrow terminal that never followed its window.
+    ///
+    /// The size is also remembered for the block, with a stamp, so a stream
+    /// that was opening its data connection at that moment can tell that it
+    /// announced a size that is already out of date and ask for the newer one.
+    fn announce_resize(&self, block_id: &str, columns: u16, rows: u16) -> usize {
+        let mut sent = 0;
+        self.remember_size(block_id, columns, rows);
+        {
+            let slots = self.resizes.lock().expect("resizes");
+            for slot in slots
+                .slots
+                .values()
+                .filter(|slot| slot.block_id == block_id)
+            {
+                // Never fails: the newest size replaces one the stream has not
+                // written yet, and a stream that is gone only loses a message
+                // it could not receive anyway.
+                slot.sender
+                    .send_replace(Some(resize_apc(slot.nonce, columns, rows)));
+                sent += 1;
+            }
+        }
+        sent
+    }
+
+    /// The stamp to compare a size read from the backend against.
+    fn size_stamp(&self) -> u64 {
+        self.size_stamp.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    fn remember_size(&self, block_id: &str, columns: u16, rows: u16) {
+        let stamp = self.size_stamp();
+        self.sizes
+            .lock()
+            .expect("sizes")
+            .insert(block_id.to_string(), (columns, rows, stamp));
+    }
+
+    /// The size a block was resized to after `stamp`, if there was one.
+    fn size_since(&self, block_id: &str, stamp: u64) -> Option<(u16, u16)> {
+        self.sizes
+            .lock()
+            .expect("sizes")
+            .get(block_id)
+            .filter(|(_, _, at)| *at > stamp)
+            .map(|(columns, rows, _)| (*columns, *rows))
     }
 
     /// Mint a ticket, dropping the expired ones first so an unused
@@ -235,7 +375,7 @@ impl Inner {
 
 /// Run the bridge.
 pub async fn run(options: Options) -> Result<()> {
-    crate::log::init(&options.log_file)?;
+    crate::log::init(&options.log_file, &options.log_level)?;
 
     let snapshot = load_snapshot(&options.snapshot_file)?;
     let revision_file = options.log_file.with_file_name("revision");
@@ -266,6 +406,9 @@ pub async fn run(options: Options) -> Result<()> {
         snapshot,
         tickets: Mutex::new(HashMap::new()),
         inputs: Mutex::new(InputSlots::default()),
+        resizes: Mutex::new(ResizeSlots::default()),
+        sizes: Mutex::new(HashMap::new()),
+        size_stamp: AtomicU64::new(0),
         connections: AtomicU64::new(0),
         subscribers: Mutex::new(Vec::new()),
         revision: Mutex::new(revision),
@@ -404,14 +547,15 @@ async fn accept_loop(inner: Arc<Inner>, listener: UnixListener) -> Result<()> {
             // connection, control and data alike, and on every path
             // (`/api/help` and `/llms.txt` included). A refused connection is
             // dropped with nothing read from it.
-            let stream = match admit_connection(&inner, stream).await {
-                Ok(stream) => stream,
+            let (stream, peer) = match admit_connection(&inner, stream).await {
+                Ok(admitted) => admitted,
                 Err(()) => return,
             };
             let io = TokioIo::new(stream);
             let service = service_fn(move |request| {
                 let inner = inner.clone();
-                async move { Ok::<_, hyper::Error>(handle(request, inner).await) }
+                let peer = peer.clone();
+                async move { Ok::<_, hyper::Error>(handle(request, inner, Some(peer)).await) }
             });
             if let Err(error) = hyper::server::conn::http1::Builder::new()
                 .serve_connection(io, service)
@@ -451,7 +595,10 @@ async fn run_exec(argv: &[String]) -> Result<()> {
 /// then decide once more. On refusal (or a capture failure) the reason and
 /// the peer pid go into the log and the connection is dropped without reading
 /// anything.
-async fn admit_connection(inner: &Inner, stream: UnixStream) -> Result<UnixStream, ()> {
+async fn admit_connection(
+    inner: &Inner,
+    stream: UnixStream,
+) -> Result<(UnixStream, admission::PeerCtx), ()> {
     let peer = match inner.admission.capture(stream.as_raw_fd()) {
         Ok(peer) => peer,
         Err(refusal) => {
@@ -495,7 +642,7 @@ async fn admit_connection(inner: &Inner, stream: UnixStream) -> Result<UnixStrea
                 peer_uid = peer.uid,
                 "connection admitted"
             );
-            Ok(stream)
+            Ok((stream, peer))
         }
         Err(refusal) => {
             log_refusal(&refusal);
@@ -555,7 +702,6 @@ fn log_refusal(refusal: &Refusal) {
 fn is_refused_method(method: &str) -> bool {
     const REFUSED: &[&str] = &[
         "block.close",
-        "block.event",
         "client.action",
         "client.inspect",
         "client.key",
@@ -576,7 +722,6 @@ fn is_refused_method(method: &str) -> bool {
         "com.superlogical.terminal.input_mode",
         "com.superlogical.terminal.list_dir",
         "com.superlogical.terminal.modes",
-        "com.superlogical.terminal.ports",
         "com.superlogical.terminal.program_resume_records",
         "com.superlogical.terminal.reset",
         "com.superlogical.terminal.upload_begin",
@@ -587,14 +732,12 @@ fn is_refused_method(method: &str) -> bool {
         "server.apple.grant_file_access",
         "server.apple.privacy_status",
         "server.config_reload",
-        "server.status",
         "server.stop",
         "server.tailscale.disable",
         "server.tailscale.enable",
         "server.tailscale.login",
         "server.tailscale.logout",
         "server.tailscale.rename",
-        "server.whoami",
         "session.attach_all",
         "session.close_layer",
         "session.close_window",
@@ -604,13 +747,11 @@ fn is_refused_method(method: &str) -> bool {
         "session.detach_block",
         "session.disown_block",
         "session.float_block",
-        "session.focus_block",
         "session.focus_direction",
         "session.focus_next_pane",
         "session.focus_next_window",
         "session.focus_previous_pane",
         "session.focus_previous_window",
-        "session.focus_window",
         "session.help",
         "session.list_clients",
         "session.lower_layer",
@@ -636,8 +777,48 @@ fn is_refused_method(method: &str) -> bool {
     REFUSED.contains(&method) || method.starts_with("com.superlogical.fs.")
 }
 
+/// The error a refused method answers with.
+///
+/// The Rex client shows this text, so the refusals a person can reach with a
+/// menu item or a keystroke say what the bridge cannot do and what to do
+/// instead, in terms of Pohunek as well as Rex. Nothing here is a payload: the
+/// method name is all that is used.
+fn refusal(method: &str) -> RexError {
+    let message = match method {
+        // A Rex split, tab, window or session creates blocks on the host. Each
+        // Pohunek session is exactly one block here, and creating a Pohunek
+        // session is not something the bridge may do.
+        "session.new_split" => "This host cannot split a window: a Rex split would create a new block ".to_string()
+            + "on this host, where one Pohunek session is already one block. Open another Pohunek "
+            + "session as its own window, or create one on Linux with `pohunek session new`.",
+        "session.new_window" | "session.new_block" | "session.new_layer"
+        | "session.create" => {
+            "This host cannot create sessions, windows or blocks. Create the Pohunek session on ".to_string()
+                + "Linux with `pohunek session new`; it shows up here as its own window."
+        }
+        // Key, paste and mouse events would have to be turned into terminal
+        // input. The bridge writes only bytes, and it is not a terminal
+        // emulator, so Rex.app typing stays on the Pohunek side.
+        "block.event" | "client.key" | "client.action" | "client.perform"
+        | "client.reply" => {
+            "This bridge cannot turn Rex key, paste or mouse events into terminal input. Type ".to_string()
+                + "into the session with `pohunek attach` on Linux; the same screen shows here."
+        }
+        _ => format!(
+            "{method} is refused by the bridge admission policy: this host serves a Pohunek \
+             session as one read-and-type terminal block and nothing that creates, closes or \
+             reconfigures it."
+        ),
+    };
+    RexError::new("refused", message)
+}
+
 /// Serve one HTTP request.
-async fn handle(request: Request<Incoming>, inner: Arc<Inner>) -> Response<Full<Bytes>> {
+async fn handle(
+    request: Request<Incoming>,
+    inner: Arc<Inner>,
+    peer: Option<admission::PeerCtx>,
+) -> Response<Full<Bytes>> {
     let path = request.uri().path().to_string();
     let method = request.method().clone();
     tracing::debug!(event = "http.request", method = %method, path = %path, "request");
@@ -648,8 +829,8 @@ async fn handle(request: Request<Incoming>, inner: Arc<Inner>) -> Response<Full<
             .header("content-type", "text/plain; charset=utf-8")
             .body(Full::new(Bytes::from(help::llms_txt())))
             .expect("static response"),
-        (hyper::Method::GET, "/api/control") => upgrade(request, inner, true),
-        (hyper::Method::GET, "/api/data") => upgrade(request, inner, false),
+        (hyper::Method::GET, "/api/control") => upgrade(request, inner, true, peer),
+        (hyper::Method::GET, "/api/data") => upgrade(request, inner, false, peer),
         _ => {
             tracing::info!(event = "http.not_found", path = %path, "404");
             Response::builder()
@@ -673,6 +854,7 @@ fn upgrade(
     mut request: Request<Incoming>,
     inner: Arc<Inner>,
     control: bool,
+    peer: Option<admission::PeerCtx>,
 ) -> Response<Full<Bytes>> {
     let key = match request
         .headers()
@@ -754,7 +936,7 @@ fn upgrade(
                 .await;
                 tracing::info!(event = "ws.open", subprotocol = %subprotocol, "WebSocket open");
                 if control {
-                    control_connection(ws, inner).await;
+                    control_connection(ws, inner, peer).await;
                 } else {
                     data_connection(ws, inner, subprotocol.clone()).await;
                 }
@@ -771,11 +953,18 @@ struct Conn {
     client_id: String,
     attached: HashSet<String>,
     seq: u64,
+    /// The window this client asked to treat as active with
+    /// `session.focus_window`. The bridge has no window focus of its own to
+    /// change, but the client that asked should see the answer it chose.
+    active_window: Option<String>,
+    /// What admission attested about the peer, for `server.whoami`.
+    peer: Option<admission::PeerCtx>,
 }
 
 async fn control_connection(
     ws: WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>,
     inner: Arc<Inner>,
+    peer: Option<admission::PeerCtx>,
 ) {
     let (mut sink, mut stream) = ws.split();
     let hello = match tokio::time::timeout(Duration::from_secs(5), stream.next()).await {
@@ -833,6 +1022,8 @@ async fn control_connection(
         client_id,
         attached: HashSet::new(),
         seq: 0,
+        active_window: None,
+        peer,
     };
 
     loop {
@@ -979,10 +1170,7 @@ async fn handle_request(
     payload: &Value,
 ) -> RexResult<Value> {
     if is_refused_method(method) {
-        return Err(RexError::new(
-            "refused",
-            format!("{method} is refused by the bridge admission policy"),
-        ));
+        return Err(refusal(method));
     }
     match method {
         "help.all" => Ok(help::document()),
@@ -994,7 +1182,21 @@ async fn handle_request(
             "api_revision": API_REVISION,
             "api_min_revision": 0,
         })),
-        "hosts.list" => Ok(json!({ "hosts": [] })),
+        // What an adding client reads before it records a host: the same
+        // object `session.bootstrap` reports, so an admitted peer learns
+        // nothing new. The schema allows no extra field (it sets
+        // `additionalProperties: false`), so the build is reported by
+        // `server.version` instead.
+        "server.status" => {
+            let count = inner.backend.sessions().await?.len();
+            Ok(server_status(inner, count))
+        }
+        // The peer admission admitted: it runs as the bridge's own uid in an
+        // sshd login on an allowlisted host, which is all the bridge knows.
+        "server.whoami" => Ok(whoami(conn)),
+        // The bridge knows no other hosts of its own, so the list is always
+        // empty and the hash names that empty list.
+        "hosts.list" => Ok(json!({ "hosts": [], "hash": EMPTY_HOSTS_HASH })),
         "block_creator.list" => Ok(json!({ "creators": [terminal_creator(inner)] })),
         "client.keymap" => Ok(empty_keymap()),
         "session.list" => Ok(json!({
@@ -1006,13 +1208,49 @@ async fn handle_request(
             let session_id = string_field(payload, "session_id")?;
             let model = inner.backend.model(session_id).await?;
             let revision = inner.next_revision();
-            Ok(view_json(&model, revision))
+            Ok(view_json(&model, revision, conn.active_window.as_deref()))
         }
         "session.list_blocks" => {
             let session_id = string_field(payload, "session_id")?;
             let model = inner.backend.model(session_id).await?;
             Ok(blocks_json(&model, &inner.host_id))
         }
+        // Focus is client-local here: one Pohunek session is one Rex window,
+        // so the bridge has nothing to move. It answers with the session's
+        // revision and remembers the window for this connection's view, which
+        // is exactly what the asking client needs to see.
+        "session.focus_window" => {
+            let session_id = string_field(payload, "session_id")?;
+            let model = inner.backend.model(session_id).await?;
+            let window_id = payload.get("window_id").and_then(Value::as_str);
+            if let Some(window_id) = window_id {
+                if !model.windows.iter().any(|window| window.id == window_id) {
+                    return Err(RexError::new("not_found", format!("no window {window_id}")));
+                }
+            }
+            conn.active_window = window_id.map(str::to_string);
+            Ok(json!({ "revision": current_revision(inner) }))
+        }
+        "session.focus_block" => {
+            let session_id = string_field(payload, "session_id")?;
+            let model = inner.backend.model(session_id).await?;
+            let block_id = payload.get("block_id").and_then(Value::as_str);
+            let window = match block_id {
+                Some(block_id) => Some(
+                    model
+                        .windows
+                        .iter()
+                        .find(|window| window.block_id == block_id)
+                        .ok_or_else(|| {
+                            RexError::new("not_found", format!("no block {block_id}"))
+                        })?,
+                ),
+                None => None,
+            };
+            conn.active_window = window.map(|window| window.id.clone());
+            Ok(json!({ "revision": current_revision(inner) }))
+        }
+        "block.event" => block_event(inner, conn, payload).await,
         "block.method" => {
             let session_id = string_field(payload, "session_id")?.to_string();
             let block_id = string_field(payload, "block_id")?.to_string();
@@ -1072,7 +1310,7 @@ async fn bootstrap(inner: &Arc<Inner>, conn: &mut Conn, payload: &Value) -> RexR
         let model = inner.backend.model(&entry.id).await?;
         conn.attached.insert(entry.id.clone());
         let revision = inner.next_revision();
-        let view = view_json(&model, revision);
+        let view = view_json(&model, revision, conn.active_window.as_deref());
         let item = json!({
             "session": { "session_id": entry.id, "label": entry.label },
             "view": view,
@@ -1105,7 +1343,7 @@ async fn attach(inner: &Arc<Inner>, conn: &mut Conn, payload: &Value) -> RexResu
     let revision = inner.next_revision();
     Ok(json!({
         "client_id": conn.client_id,
-        "view": view_json(&model, revision),
+        "view": view_json(&model, revision, conn.active_window.as_deref()),
     }))
 }
 
@@ -1150,7 +1388,20 @@ async fn block_method(
                 .backend
                 .resize(session_id, block_id, columns, rows)
                 .await?;
-            tracing::info!(event = "block.resize", block_id, columns, rows, "resized");
+            // The Rex terminal stream carries a resize message right after the
+            // snapshot and another each time the size changes. A client does
+            // not move its own grid from its own request: it draws what the
+            // stream tells it, so this message is what makes the window that
+            // asked, and every other stream of the block, follow the PTY.
+            let announced = inner.announce_resize(block_id, columns, rows);
+            tracing::info!(
+                event = "block.resize",
+                block_id,
+                columns,
+                rows,
+                announced,
+                "resized"
+            );
             Ok(json!({}))
         }
         other => {
@@ -1173,21 +1424,34 @@ fn require_attach(conn: &Conn, session_id: &str) -> RexResult<()> {
     ))
 }
 
-/// The `columns` and `rows` of a `resize` call, refused when out of range.
+/// The `columns` and `rows` of a `resize` call.
+///
+/// Both are required and must fit a terminal: a size of zero or a value past
+/// `u16` is refused with the numbers in the message instead of being clamped to
+/// a size the client never asked for.
 fn dimensions(args: &Value) -> RexResult<(u16, u16)> {
-    let columns = args.get("columns").and_then(Value::as_u64).unwrap_or(0);
-    let rows = args.get("rows").and_then(Value::as_u64).unwrap_or(0);
-    let columns = u16::try_from(columns)
-        .map_err(|_| RexError::new("bad_request", "columns does not fit a terminal"))?;
-    let rows = u16::try_from(rows)
-        .map_err(|_| RexError::new("bad_request", "rows does not fit a terminal"))?;
-    if columns == 0 || rows == 0 {
-        return Err(RexError::new(
-            "bad_request",
-            format!("the terminal needs nonzero columns and rows, got {columns}x{rows}"),
-        ));
+    fn side(args: &Value, field: &str) -> RexResult<u16> {
+        let value = args.get(field).and_then(Value::as_u64).ok_or_else(|| {
+            RexError::new(
+                "bad_request",
+                format!("the resize needs an integer {field}"),
+            )
+        })?;
+        let side = u16::try_from(value).map_err(|_| {
+            RexError::new(
+                "bad_request",
+                format!("the resize {field} {value} does not fit a terminal"),
+            )
+        })?;
+        if side == 0 {
+            return Err(RexError::new(
+                "bad_request",
+                format!("the resize needs a nonzero {field}"),
+            ));
+        }
+        Ok(side)
     }
-    Ok((columns, rows))
+    Ok((side(args, "columns")?, side(args, "rows")?))
 }
 
 async fn own_block(inner: &Arc<Inner>, conn: &mut Conn, payload: &Value) -> RexResult<Value> {
@@ -1479,6 +1743,13 @@ async fn data_connection(
     // Every attach uses the size the daemon reports for the session, so opening
     // a stream to read a block never resizes the live PTY. A Rex client's own
     // resize goes through `session.resize`, which changes that same size.
+    //
+    // The stamp is taken before the size is read: a resize applied while this
+    // call is in flight gets a newer stamp, so the check after the slot is
+    // bound sees it and corrects the message this stream opens with. Rex.app
+    // does resize while its stream opens (two of those in the owner's log are
+    // 26 and 57 ms before the same block's `data.welcome`).
+    let size_stamp = inner.size_stamp();
     let (source, announced) = match inner
         .backend
         .open_data(&ticket.session_id, &ticket.block_id)
@@ -1543,67 +1814,313 @@ async fn data_connection(
         "stream open"
     );
 
+    // Every data stream of a block hears about a new size: the PTY is shared,
+    // so a resize one Rex client asks for moves the grid of all of them.
+    let connection = inner.next_connection();
+    let (resize_tx, mut resize_rx) = watch::channel::<Option<Vec<u8>>>(None);
+    inner.bind_resize(connection, &ticket.block_id, nonce, resize_tx);
+    // The parser state of the bytes forwarded so far, so a resize message is
+    // only inserted between complete escape sequences and characters.
+    let mut vt = SequenceState::new();
+    // The one size this stream still has to draw, if any. One slot and not a
+    // queue: the newest size replaces an older one, so a fast drag leaves the
+    // stream with the size that is true now instead of a backlog.
+    let mut pending: Option<PendingResize> = None;
+    // A resize that landed while this stream was opening: the size it just
+    // announced is already out of date, and the announcer had no slot to reach.
+    if let Some(size) = inner.size_since(&ticket.block_id, size_stamp) {
+        if size != (cols, rows) {
+            tracing::info!(
+                event = "data.catch_up",
+                block_id = %ticket.block_id,
+                columns = size.0,
+                rows = size.1,
+                "a resize landed while the stream was opening"
+            );
+            pending = Some(PendingResize {
+                bytes: resize_apc(nonce, size.0, size.1),
+                since: Instant::now(),
+            });
+            if !flush_resizes(&mut sink, &mut vt, &mut pending, Instant::now(), false).await {
+                return;
+            }
+        }
+    }
+
     match source {
         Source::Script { text } => {
             let _ = sink
                 .send(Message::Binary(format!("{text}\r\n").into_bytes().into()))
                 .await;
             // Keep the connection open the way a terminal would: read until the
-            // client leaves.
-            while let Some(message) = stream.next().await {
-                match message {
-                    Ok(Message::Close(_)) | Err(_) => break,
-                    Ok(_) => {}
+            // client leaves. A script produces one chunk and then nothing, so
+            // from here on the stream is quiet.
+            let last_chunk = Instant::now();
+            loop {
+                tokio::select! {
+                    biased;
+                    message = stream.next() => match message {
+                        Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                        Some(Ok(_)) => {}
+                    },
+                    received = resize_rx.changed() => {
+                        if received.is_err() { break }
+                        take_resize(&mut resize_rx, &mut pending);
+                        if !flush_resizes(&mut sink, &mut vt, &mut pending, last_chunk, false).await {
+                            break;
+                        }
+                    }
+                    _ = hold_deadline(&pending, last_chunk) => {
+                        if !flush_resizes(&mut sink, &mut vt, &mut pending, last_chunk, true).await {
+                            break;
+                        }
+                    }
                 }
             }
         }
         Source::Pohunek {
-            stream: mut pohunek,
+            stream: pohunek,
             _control,
         } => {
-            let (input_tx, mut input_rx) = mpsc::channel::<Vec<u8>>(64);
-            let connection = inner.next_connection();
-            inner.bind_input(&ticket.owner, connection, &ticket.block_id, input_tx);
-            let mut buffer = vec![0u8; 32 * 1024];
-            loop {
-                tokio::select! {
-                    read = pohunek.read(&mut buffer) => {
-                        match read {
-                            Ok(0) => {
-                                tracing::info!(event = "data.stream_end", block_id = %ticket.block_id, "daemon closed");
-                                break;
-                            }
-                            Ok(count) => {
-                                if sink.send(Message::Binary(buffer[..count].to_vec().into())).await.is_err() {
-                                    break;
-                                }
-                            }
-                            Err(error) => {
-                                tracing::info!(event = "data.stream_error", block_id = %ticket.block_id, error = %error);
-                                break;
-                            }
-                        }
+            pump_pohunek(
+                &inner,
+                &ticket.block_id,
+                &ticket.owner,
+                connection,
+                pohunek,
+                stream,
+                sink,
+                resize_rx,
+                vt,
+                pending,
+            )
+            .await;
+        }
+    }
+    inner.release_resize(connection);
+}
+
+/// The loop that serves one Pohunek data connection.
+///
+/// Generic over its three sides, so a test can drive it with a duplex reader, a
+/// client stream and a sink of its own. The biased order is the point of the
+/// function: the client and resize arms are polled before the reader, so a
+/// program that outruns a slow client cannot starve them, and only the hold
+/// timer comes after the reader, so a sequence that is still arriving is never
+/// cut.
+#[allow(clippy::too_many_arguments)]
+async fn pump_pohunek<R, C, S>(
+    inner: &Arc<Inner>,
+    block_id: &str,
+    owner: &str,
+    connection: u64,
+    mut pohunek: R,
+    mut client: C,
+    mut sink: S,
+    mut resize_rx: watch::Receiver<Option<Vec<u8>>>,
+    mut vt: SequenceState,
+    mut pending: Option<PendingResize>,
+) where
+    R: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    C: futures_util::Stream<Item = tokio_tungstenite::tungstenite::Result<Message>> + Unpin,
+    S: SinkExt<Message> + Unpin,
+    <S as futures_util::Sink<Message>>::Error: std::fmt::Display,
+{
+    let (input_tx, mut input_rx) = mpsc::channel::<Vec<u8>>(64);
+    inner.bind_input(owner, connection, block_id, input_tx);
+    let mut buffer = vec![0u8; 32 * 1024];
+    // When this stream last gave bytes. The hold bound is the time the
+    // stream has been *quiet*, not the time the size has been due: a
+    // program that is still writing a long OSC 52 or sixel payload is
+    // not stalled, and cutting its sequence would draw the rest of it
+    // on the grid as text.
+    let mut last_chunk = Instant::now();
+    loop {
+        // A ready reader always wins over the hold timer, so the
+        // abort cannot happen while bytes are arriving; the arms that
+        // carry what the client and the announcer have to say are
+        // polled before it, so a program that outruns a slow client
+        // cannot starve them either.
+        tokio::select! {
+            biased;
+            input = input_rx.recv() => {
+                let Some(bytes) = input else { break };
+                let count = bytes.len();
+                if pohunek.write_all(&bytes).await.is_err() {
+                    break;
+                }
+                tracing::info!(event = "data.input", block_id = %block_id, bytes = count, "typed");
+            }
+            message = client.next() => {
+                match message {
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                    Some(Ok(Message::Ping(payload))) => { let _ = sink.send(Message::Pong(payload)).await; }
+                    Some(Ok(_)) => {}
+                }
+            }
+            received = resize_rx.changed() => {
+                if received.is_err() { break }
+                take_resize(&mut resize_rx, &mut pending);
+                if !flush_resizes(&mut sink, &mut vt, &mut pending, last_chunk, false).await {
+                    break;
+                }
+            }
+            read = pohunek.read(&mut buffer) => {
+                match read {
+                    Ok(0) => {
+                        tracing::info!(event = "data.stream_end", block_id = %block_id, "daemon closed");
+                        break;
                     }
-                    input = input_rx.recv() => {
-                        let Some(bytes) = input else { break };
-                        let count = bytes.len();
-                        if pohunek.write_all(&bytes).await.is_err() {
+                    Ok(count) => {
+                        last_chunk = Instant::now();
+                        // The resize arm is polled before the reader, but it
+                        // cannot run while this arm is sending a chunk to a
+                        // slow client, so a size that landed in that window is
+                        // taken here; without it the size would wait until the
+                        // client caught up with the output.
+                        take_changed_resize(&mut resize_rx, &mut pending);
+                        // A message that was due before this chunk goes
+                        // first, then the chunk, and then whatever the
+                        // chunk itself made due: a chunk that ends a
+                        // sequence is the moment a held resize can go.
+                        if !flush_resizes(&mut sink, &mut vt, &mut pending, last_chunk, false).await {
                             break;
                         }
-                        tracing::info!(event = "data.input", block_id = %ticket.block_id, bytes = count, "typed");
-                    }
-                    message = stream.next() => {
-                        match message {
-                            Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
-                            Some(Ok(Message::Ping(payload))) => { let _ = sink.send(Message::Pong(payload)).await; }
-                            Some(Ok(_)) => {}
+                        let chunk = &buffer[..count];
+                        if sink.send(Message::Binary(chunk.to_vec().into())).await.is_err() {
+                            break;
                         }
+                        vt.feed(chunk);
+                        if !flush_resizes(&mut sink, &mut vt, &mut pending, last_chunk, false).await {
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        tracing::info!(event = "data.stream_error", block_id = %block_id, error = %error);
+                        break;
                     }
                 }
             }
-            inner.release_input(&ticket.owner, &ticket.block_id, connection);
+            _ = hold_deadline(&pending, last_chunk) => {
+                // The stream stayed inside a sequence and stopped
+                // writing: cancel it and announce the size, so the grid
+                // does not stay stale until the program speaks again.
+                if !flush_resizes(&mut sink, &mut vt, &mut pending, last_chunk, true).await {
+                    break;
+                }
+            }
         }
     }
+    inner.release_input(owner, block_id, connection);
+}
+
+/// One size a stream still has to draw, and since when it has been due.
+struct PendingResize {
+    bytes: Vec<u8>,
+    since: Instant,
+}
+
+/// Take the newest size the announcer left for this stream, if any.
+fn take_resize(rx: &mut watch::Receiver<Option<Vec<u8>>>, pending: &mut Option<PendingResize>) {
+    // The newest size wins: an older one that never went out is simply
+    // replaced, it can only name a size the terminal no longer has. The moment
+    // it became due stays, so a drag that keeps arriving cannot push the bound
+    // ahead of it for ever.
+    if let Some(bytes) = rx.borrow_and_update().clone() {
+        let since = pending
+            .as_ref()
+            .map(|pending| pending.since)
+            .unwrap_or_else(Instant::now);
+        *pending = Some(PendingResize { bytes, since });
+    }
+}
+
+/// Take a size that arrived while the loop was busy, if there is one.
+///
+/// The resize arm of a stream's loop is polled only when the reader had
+/// nothing, so a program that outruns a slow client would otherwise hold a
+/// size back until its output paused. The chunk path calls this before it
+/// flushes, which is where such a size is taken.
+fn take_changed_resize(
+    rx: &mut watch::Receiver<Option<Vec<u8>>>,
+    pending: &mut Option<PendingResize>,
+) {
+    if rx.has_changed().unwrap_or(false) {
+        take_resize(rx, pending);
+    }
+}
+
+/// When a held message gives up waiting for the stream to come back to ground.
+///
+/// The bound counts quiet time: the timer waits until the later of the moment
+/// the size became due and the moment the stream last gave bytes, so a program
+/// that is still writing a long sequence is never cut. The sleep is only
+/// selected while something is pending, so an idle stream wakes for nothing.
+async fn hold_deadline(pending: &Option<PendingResize>, last_chunk: Instant) {
+    match pending {
+        Some(pending) => {
+            // A few milliseconds past the bound, so the timer cannot fire on
+            // the wrong side of it and leave the loop waiting again.
+            let deadline = pending.since.max(last_chunk)
+                + crate::stream::HOLD_LIMIT
+                + Duration::from_millis(5);
+            tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await
+        }
+        None => std::future::pending().await,
+    }
+}
+
+/// Send the message that is due, if it may go now.
+///
+/// Returns `false` when the client is gone. The decision itself is
+/// [`crate::stream::insertion`]: between sequences and characters the message
+/// goes out, inside one it waits, and a stream that has been quiet inside one
+/// for the whole bound has that sequence cancelled with CAN first, so the
+/// message is not held for as long as the program stays quiet.
+///
+/// Only the hold timer may abort a sequence (`may_abort`); every flush that
+/// follows a chunk may only send or wait, because the sequence is still
+/// arriving at that point.
+async fn flush_resizes<S>(
+    sink: &mut S,
+    vt: &mut SequenceState,
+    pending: &mut Option<PendingResize>,
+    last_chunk: Instant,
+    may_abort: bool,
+) -> bool
+where
+    S: SinkExt<Message> + Unpin,
+    <S as futures_util::Sink<Message>>::Error: std::fmt::Display,
+{
+    let Some(due) = pending.as_ref() else {
+        return true;
+    };
+    // How long the stream has been quiet, counted from whichever came later:
+    // the size becoming due, or the last bytes the stream gave.
+    let quiet = Instant::now().saturating_duration_since(due.since.max(last_chunk));
+    let bytes = match crate::stream::insertion(vt.is_ground(), quiet, may_abort) {
+        crate::stream::Insertion::Send => due.bytes.clone(),
+        crate::stream::Insertion::Wait => return true,
+        crate::stream::Insertion::SendAfterAbort => {
+            tracing::info!(
+                event = "data.resize_abort",
+                quiet_ms = quiet.as_millis() as u64,
+                "a sequence stayed open and the stream went quiet, so it is cancelled before the resize"
+            );
+            let mut bytes = vec![crate::stream::CANCEL];
+            bytes.extend_from_slice(&due.bytes);
+            // The terminal drops the open sequence at CAN and reads what comes
+            // next as between sequences, so the tracker starts again from there
+            // too instead of staying a sequence behind for good.
+            *vt = SequenceState::new();
+            bytes
+        }
+    };
+    *pending = None;
+    if sink.send(Message::Binary(bytes.into())).await.is_err() {
+        return false;
+    }
+    true
 }
 
 async fn reject<S>(sink: &mut S, reason: u8)
@@ -1651,7 +2168,12 @@ fn sessions_json(sessions: &[crate::backend::Entry]) -> Vec<Value> {
 }
 
 /// One session's view.
-fn view_json(model: &Model, revision: u64) -> Value {
+///
+/// `active_window` is the window the asking client focused with
+/// `session.focus_window`. The bridge has one window per Pohunek session, so a
+/// focus the client reports is the client's own view of the same tree; when it
+/// names no window of this session the tree's own active window is reported.
+fn view_json(model: &Model, revision: u64, active_window: Option<&str>) -> Value {
     let windows = model
         .windows
         .iter()
@@ -1675,11 +2197,14 @@ fn view_json(model: &Model, revision: u64) -> Value {
             })
         })
         .collect::<Vec<_>>();
+    let active = active_window
+        .filter(|id| model.windows.iter().any(|window| window.id == *id))
+        .unwrap_or(&model.active_window);
     json!({
         "revision": revision,
         "session_id": model.id,
         "label": model.label,
-        "active_window_id": model.active_window,
+        "active_window_id": active,
         "windows": windows,
     })
 }
@@ -1717,6 +2242,98 @@ fn terminal_creator(inner: &Inner) -> Value {
         "flavors": terminal["flavors"].clone(),
         "api": { "methods": methods, "events": {} },
     })
+}
+
+/// The `hash` of the always-empty host list, as the schema requires.
+///
+/// `hosts.list` must name the version of the list it returns, and the bridge
+/// knows no other Rex hosts, so the list never changes. The value is the
+/// SHA-256 of the empty JSON array, in lowercase hexadecimal, the shape the
+/// schema names for a host list hash.
+const EMPTY_HOSTS_HASH: &str = "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945";
+
+/// The revision the tree is at, without taking the next one: a call that
+/// changed nothing reports the current revision.
+fn current_revision(inner: &Inner) -> u64 {
+    *inner.revision.lock().expect("revision")
+}
+
+/// `server.whoami`: how the bridge identified this client.
+///
+/// Admission has already decided that the peer runs as the bridge's own uid
+/// from an allowlisted sshd login, so the principal is that peer and nothing
+/// else is claimed. The account name is left out: the bridge does not resolve
+/// one.
+fn whoami(conn: &Conn) -> Value {
+    match &conn.peer {
+        Some(peer) => json!({
+            "principal": {
+                "kind": "peer",
+                "transport": "unix",
+                "display": format!("uid {}", peer.uid),
+                "uid": peer.uid,
+                "pid": peer.pid,
+            }
+        }),
+        None => json!({
+            "principal": {
+                "kind": "peer",
+                "transport": "unix",
+                "display": "uid unknown",
+            }
+        }),
+    }
+}
+
+/// `block.event`: input events for a block.
+///
+/// Only `focus` is answered, as a no-op: it is the client telling the block
+/// that the person moved to it or away from it, and the bridge keeps no focus
+/// of its own. Every other kind is key, paste, mouse or wheel input, which the
+/// bridge cannot turn into terminal bytes, so it is refused with the same
+/// message as `client.key` instead of being silently dropped.
+async fn block_event(inner: &Arc<Inner>, conn: &mut Conn, payload: &Value) -> RexResult<Value> {
+    let session_id = string_field(payload, "session_id")?.to_string();
+    let block_id = string_field(payload, "block_id")?.to_string();
+    let event = payload
+        .get("event")
+        .and_then(Value::as_object)
+        .ok_or_else(|| RexError::new("bad_request", "block.event needs an event object"))?;
+    let kind = event
+        .get("type")
+        .and_then(Value::as_str)
+        .ok_or_else(|| RexError::new("bad_request", "the event needs a string type"))?;
+    // The payload can carry typed text, so only its shape is logged, never a
+    // value.
+    let fields = event
+        .get("payload")
+        .and_then(Value::as_object)
+        .map(|payload| {
+            let mut names = payload.keys().cloned().collect::<Vec<String>>();
+            names.sort();
+            names
+        })
+        .unwrap_or_default();
+    tracing::debug!(
+        event = "block.event",
+        session_id,
+        block_id,
+        kind,
+        payload_fields = ?fields,
+        "input event"
+    );
+    require_attach(conn, &session_id)?;
+    inner.backend.ensure_block(&session_id, &block_id).await?;
+    match kind {
+        "focus" => Ok(json!({})),
+        // The kinds a client may send that the bridge cannot turn into
+        // terminal bytes.
+        "key" | "paste" | "mouse" | "wheel" => Err(refusal("block.event")),
+        _ => Err(RexError::new(
+            "bad_request",
+            format!("the bridge does not know the event type {kind}"),
+        )),
+    }
 }
 
 /// The keymap the bridge offers: none.
@@ -1994,6 +2611,12 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::Window;
+
+    use futures_util::Sink;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::AsyncWrite;
 
     fn scratch() -> PathBuf {
         let path = std::env::temp_dir().join(format!(
@@ -2047,8 +2670,6 @@ mod tests {
             "session.detach_block",
             "session.float_block",
             "session.zoom_block",
-            "session.focus_block",
-            "session.focus_window",
             "session.resize_layer",
             "session.resize_pane",
             "session.set_label",
@@ -2075,6 +2696,10 @@ mod tests {
         for method in [
             "help.all",
             "server.version",
+            // Served as the object `session.bootstrap` already reports: an
+            // adding client reads the host identity from it.
+            "server.status",
+            "server.whoami",
             "hosts.list",
             "client.keymap",
             "session.list",
@@ -2088,6 +2713,14 @@ mod tests {
             "block_creator.list",
             "data.connect",
             "target.resolve",
+            // Focus is client-local: one Pohunek session is one Rex window, so
+            // there is nothing to move on the host and the bridge answers with
+            // the client's own view.
+            "session.focus_window",
+            "session.focus_block",
+            // `block.event` is answered for `focus` only; the input kinds are
+            // refused inside the handler with the key-input message.
+            "block.event",
             // The served terminal block methods (`handle_request`'s
             // `TERMINAL_CREATOR.` arm): a client following `help.all` must be
             // able to call them.
@@ -2100,6 +2733,9 @@ mod tests {
             "com.superlogical.terminal.size",
             "com.superlogical.terminal.format",
             "com.superlogical.terminal.write",
+            // The schema has `status: "unsupported"` for a server that cannot
+            // list ports, so the bridge answers instead of refusing.
+            "com.superlogical.terminal.ports",
         ] {
             assert!(
                 !is_refused_method(method),
@@ -2176,5 +2812,880 @@ mod tests {
             slots.get("client:a", "block:two").is_some(),
             "releasing one block keeps the other"
         );
+    }
+
+    /// An `Inner` with the fixed fake session: the control dispatch and the
+    /// resize announcement are exercised without a daemon or a socket.
+    fn test_inner() -> Arc<Inner> {
+        Arc::new(Inner {
+            backend: Backend::Fake(fake::Fake::new(fake::SCREEN)),
+            snapshot: Vec::new(),
+            tickets: Mutex::new(HashMap::new()),
+            inputs: Mutex::new(InputSlots::default()),
+            resizes: Mutex::new(ResizeSlots::default()),
+            sizes: Mutex::new(HashMap::new()),
+            size_stamp: AtomicU64::new(0),
+            connections: AtomicU64::new(0),
+            subscribers: Mutex::new(Vec::new()),
+            revision: Mutex::new(0),
+            revision_file: None,
+            host_id: "host:test".to_string(),
+            instance_id: "instance:test".to_string(),
+            started_at: "2026-01-01T00:00:00Z".to_string(),
+            listen: PathBuf::from("/run/user/1000/pohunek-rex/bridge.sock"),
+            admission: Gate::new(Vec::new()).expect("the admission gate"),
+            live_scope_timeout: Duration::from_secs(1),
+        })
+    }
+
+    fn test_conn(session_id: &str) -> Conn {
+        Conn {
+            client_id: "client:test".to_string(),
+            attached: HashSet::from([session_id.to_string()]),
+            seq: 0,
+            active_window: None,
+            peer: None,
+        }
+    }
+
+    /// A resize must reach every open data stream of the block, each with its
+    /// own stream nonce, because that message is what moves a Rex client's
+    /// grid. Without it Rex.app kept drawing the size it opened the stream
+    /// with, which is the "narrow terminal that never changes" report.
+    #[tokio::test]
+    async fn a_resize_is_announced_on_every_data_stream_of_the_block() {
+        let inner = test_inner();
+        let session_id = inner.backend.sessions().await.expect("sessions")[0]
+            .id
+            .clone();
+        let block_id = inner
+            .backend
+            .model(&session_id)
+            .await
+            .expect("model")
+            .windows[0]
+            .block_id
+            .clone();
+        let (first, mut first_rx) = watch::channel::<Option<Vec<u8>>>(None);
+        let (second, mut second_rx) = watch::channel::<Option<Vec<u8>>>(None);
+        let (elsewhere, elsewhere_rx) = watch::channel::<Option<Vec<u8>>>(None);
+        inner.bind_resize(1, &block_id, 7, first);
+        inner.bind_resize(2, &block_id, 9, second);
+        inner.bind_resize(3, "block:somewhere-else", 11, elsewhere);
+        let mut conn = test_conn(&session_id);
+
+        let response = handle_request(
+            &inner,
+            &mut conn,
+            "block.method",
+            &json!({
+                "session_id": session_id,
+                "block_id": block_id,
+                "method": "resize",
+                "args": { "columns": 111, "rows": 41 },
+            }),
+        )
+        .await
+        .expect("a resize is served");
+        assert_eq!(response, json!({}));
+
+        for (rx, nonce) in [(&mut first_rx, 7_u64), (&mut second_rx, 9_u64)] {
+            let bytes = rx
+                .borrow_and_update()
+                .clone()
+                .expect("the resize is announced");
+            let text = String::from_utf8(bytes).expect("the message is text");
+            assert!(
+                text.starts_with(&format!("\u{1b}_rex1;{nonce};")),
+                "the stream's own nonce names the message: {text:?}"
+            );
+            assert!(text.contains("\"type\":\"resize\""), "{text:?}");
+            assert!(text.contains("\"cols\":111"), "{text:?}");
+            assert!(text.contains("\"rows\":41"), "{text:?}");
+            assert!(
+                text.ends_with("\u{1b}\\"),
+                "the APC is terminated: {text:?}"
+            );
+        }
+        assert!(
+            elsewhere_rx.borrow().is_none(),
+            "a stream of another block hears nothing"
+        );
+
+        let size = handle_request(
+            &inner,
+            &mut conn,
+            "block.method",
+            &json!({
+                "session_id": session_id,
+                "block_id": block_id,
+                "method": "size",
+                "args": {},
+            }),
+        )
+        .await
+        .expect("size is served");
+        assert_eq!(size["columns"], json!(111));
+        assert_eq!(size["rows"], json!(41));
+    }
+
+    /// The size a stream opens with can already be out of date: a resize that
+    /// lands between the backend read and the binding of the announcer reaches
+    /// no slot. The stamp is what tells that stream to correct itself, and it
+    /// must only answer for a resize that came after the read.
+    #[test]
+    fn a_size_that_lands_while_a_stream_opens_is_visible_to_it() {
+        let inner = test_inner();
+        assert_eq!(
+            inner.size_since("block:one", inner.size_stamp()),
+            None,
+            "a block that was never resized has nothing to correct"
+        );
+
+        let stamp = inner.size_stamp();
+        inner.remember_size("block:one", 111, 41);
+        assert_eq!(
+            inner.size_since("block:one", stamp),
+            Some((111, 41)),
+            "the resize landed after the read, so the opening size is stale"
+        );
+
+        let after = inner.size_stamp();
+        inner.remember_size("block:one", 100, 30);
+        assert_eq!(
+            inner.size_since("block:one", after),
+            Some((100, 30)),
+            "the newest size wins"
+        );
+        assert_eq!(
+            inner.size_since("block:other", stamp),
+            None,
+            "a stream is corrected only by its own block's size"
+        );
+    }
+
+    /// The remembered size has to outlive the last bound stream of the block.
+    ///
+    /// A stream that is opening already holds its stamp but takes its slot only
+    /// after the data connection is up, so between those two moments nothing
+    /// counts it as a watcher of the block. If a resize lands then and the last
+    /// bound stream closes, a prune would delete exactly the size the opening
+    /// stream still has to draw, and it would keep its stale size.
+    #[test]
+    fn a_size_outlives_the_last_stream_of_the_block_closing() {
+        let inner = test_inner();
+        let closing = inner.next_connection();
+        let (tx, _rx) = watch::channel::<Option<Vec<u8>>>(None);
+        inner.bind_resize(closing, "block:one", 7, tx);
+
+        // An opening stream reads its stamp, then a resize lands and reaches
+        // the bound stream.
+        let stamp = inner.size_stamp();
+        assert_eq!(inner.announce_resize("block:one", 111, 41), 1);
+
+        // The last bound stream of the block closes before the opening one has
+        // taken its slot.
+        inner.release_resize(closing);
+        assert_eq!(
+            inner.size_since("block:one", stamp),
+            Some((111, 41)),
+            "the opening stream must still learn the size that landed while it opened"
+        );
+    }
+
+    /// A sink that keeps the frames the bridge writes, so a test can read them.
+    struct Collect {
+        frames: Vec<Vec<u8>>,
+    }
+
+    impl Collect {
+        fn new() -> Self {
+            Self { frames: Vec::new() }
+        }
+
+        fn texts(&self) -> Vec<String> {
+            self.frames
+                .iter()
+                .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+                .collect()
+        }
+    }
+
+    impl Sink<Message> for Collect {
+        type Error = std::io::Error;
+
+        fn poll_ready(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn start_send(
+            mut self: std::pin::Pin<&mut Self>,
+            item: Message,
+        ) -> Result<(), Self::Error> {
+            if let Message::Binary(bytes) = item {
+                self.frames.push(bytes.to_vec());
+            }
+            Ok(())
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// A resize that is due while a sequence is open waits, goes out as soon as
+    /// the stream is back between sequences, and does not wait forever when
+    /// the program stops writing in the middle of one.
+    #[tokio::test]
+    async fn a_deferred_resize_goes_out_when_the_stream_is_back_at_ground() {
+        let apc = resize_apc(7, 111, 41);
+        let mut sink = Collect::new();
+        let mut vt = SequenceState::new();
+
+        // The stream is inside a CSI that the program is still writing.
+        vt.feed(b"\x1b[1;");
+        let mut pending = Some(PendingResize {
+            bytes: apc.clone(),
+            since: Instant::now(),
+        });
+        assert!(flush_resizes(&mut sink, &mut vt, &mut pending, Instant::now(), false).await);
+        assert!(sink.frames.is_empty(), "nothing may go inside the CSI");
+        assert!(pending.is_some(), "the message is kept, not dropped");
+
+        // The chunk that ends the sequence: the flush after it must send.
+        vt.feed(b"41H");
+        assert!(flush_resizes(&mut sink, &mut vt, &mut pending, Instant::now(), false).await);
+        assert_eq!(sink.texts(), vec![String::from_utf8_lossy(&apc)]);
+        assert!(pending.is_none(), "a sent message is not sent twice");
+
+        // A stream that stays quiet inside a sequence gives up the bound, not
+        // the message: the sequence is cancelled first.
+        let mut sink = Collect::new();
+        let mut vt = SequenceState::new();
+        vt.feed(b"\x1b]0;title");
+        let mut stale = Some(PendingResize {
+            bytes: apc.clone(),
+            since: Instant::now() - crate::stream::HOLD_LIMIT * 3,
+        });
+        let quiet_since = Instant::now() - crate::stream::HOLD_LIMIT * 2;
+        assert!(flush_resizes(&mut sink, &mut vt, &mut stale, quiet_since, true).await);
+        let frames = sink.frames.clone();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(
+            frames[0][0],
+            crate::stream::CANCEL,
+            "CAN ends the open sequence before the message"
+        );
+        assert_eq!(&frames[0][1..], apc.as_slice(), "then the message itself");
+        assert!(stale.is_none(), "the message has gone out");
+        assert!(
+            vt.is_ground(),
+            "the tracker starts again where the terminal is after CAN, or it \
+             would stay a sequence behind for the rest of the stream"
+        );
+    }
+
+    /// A sequence that is still arriving is not a stalled program: the bound
+    /// counts the time the stream has been quiet, so a long OSC 52 or sixel
+    /// payload that takes longer than the bound to reach a slow client is never
+    /// cut. Its tail would be drawn on the grid as text.
+    #[tokio::test]
+    async fn a_sequence_that_is_still_arriving_is_never_cancelled() {
+        let apc = resize_apc(7, 111, 41);
+        let mut sink = Collect::new();
+        let mut vt = SequenceState::new();
+        vt.feed(b"\x1b]52;c;aGVsbG8gd29ybGQ");
+        let mut pending = Some(PendingResize {
+            bytes: apc.clone(),
+            since: Instant::now() - crate::stream::HOLD_LIMIT * 5,
+        });
+
+        // The last chunk arrived a moment ago, so the stream is not quiet: even
+        // the timer may not abort, and a chunk flush may not abort at all. The
+        // "last chunk" is in the future, so the quiet time is zero whatever the
+        // wall clock does between the two calls.
+        let just_now = Instant::now() + crate::stream::HOLD_LIMIT * 10;
+        assert!(
+            flush_resizes(&mut sink, &mut vt, &mut pending, just_now, true).await,
+            "the flush reports that the client is still there"
+        );
+        assert!(
+            sink.frames.is_empty(),
+            "a sequence that is still arriving must not be cancelled"
+        );
+        assert!(
+            pending.is_some(),
+            "the message waits for the sequence to end"
+        );
+        assert!(!vt.is_ground(), "the tracker still knows where it is");
+
+        // The same message flushed from a chunk path may not abort even after a
+        // long wait, because at that moment the bytes are arriving.
+        let long_ago = Instant::now() - crate::stream::HOLD_LIMIT * 10;
+        assert!(flush_resizes(&mut sink, &mut vt, &mut pending, long_ago, false).await);
+        assert!(
+            sink.frames.is_empty(),
+            "only the timer may cancel a sequence"
+        );
+
+        // Once the sequence ends, the message goes out as it is, with no CAN.
+        vt.feed(b";aGVsbG8=\x1b\\");
+        assert!(flush_resizes(&mut sink, &mut vt, &mut pending, Instant::now(), false).await);
+        assert_eq!(sink.texts(), vec![String::from_utf8_lossy(&apc)]);
+        assert!(pending.is_none());
+    }
+
+    /// A reader that is always ready must not hold a resize back.
+    ///
+    /// The loop polls its reader before the resize arm, so with a program that
+    /// writes faster than a slow client drains the resize arm would never run.
+    /// The chunk path takes a changed size instead, which is what this models:
+    /// the reader never goes quiet, and the size still reaches the client.
+    #[tokio::test]
+    async fn an_always_ready_reader_does_not_starve_a_resize() {
+        let apc = resize_apc(7, 111, 41);
+        // Sending once marks the receiver changed before the loop looks.
+        let (tx, mut rx) = watch::channel::<Option<Vec<u8>>>(None);
+        let mut sink = Collect::new();
+        let mut vt = SequenceState::new();
+        let mut pending: Option<PendingResize> = None;
+        tx.send_replace(Some(apc.clone()));
+
+        // One pass of the chunk path: take what changed, then flush before the
+        // chunk. The reader would be ready again for the next pass.
+        take_changed_resize(&mut rx, &mut pending);
+        assert!(
+            pending.is_some(),
+            "the size was taken without the resize arm"
+        );
+        assert!(flush_resizes(&mut sink, &mut vt, &mut pending, Instant::now(), false).await);
+        assert_eq!(sink.texts(), vec![String::from_utf8_lossy(&apc)]);
+        assert!(pending.is_none());
+
+        // A second pass with nothing new sends nothing, so a busy stream does
+        // not repeat the size.
+        take_changed_resize(&mut rx, &mut pending);
+        assert!(pending.is_none());
+        assert!(flush_resizes(&mut sink, &mut vt, &mut pending, Instant::now(), false).await);
+        assert_eq!(sink.frames.len(), 1, "the size goes out once");
+
+        // A later size is taken the same way while the reader stays ready.
+        let newer = resize_apc(7, 130, 47);
+        tx.send_replace(Some(newer.clone()));
+        take_changed_resize(&mut rx, &mut pending);
+        assert!(flush_resizes(&mut sink, &mut vt, &mut pending, Instant::now(), false).await);
+        assert_eq!(
+            sink.texts(),
+            vec![
+                String::from_utf8_lossy(&apc),
+                String::from_utf8_lossy(&newer)
+            ]
+        );
+    }
+
+    /// One frame the loop wrote: its kind byte and its payload.
+    type Frame = (u8, Vec<u8>);
+
+    /// The kind byte of a frame that carries terminal bytes.
+    const DATA_FRAME: u8 = 1;
+    /// The kind byte of a Pong, so a test can tell it from a same-size payload.
+    const PONG_FRAME: u8 = 2;
+
+    /// The client sink of the loop test: every frame goes into a pipe with its
+    /// kind and length in front. The pipe holds only a few bytes, so a send
+    /// parks until the test takes bytes out of it, which is what a slow client
+    /// does to the loop.
+    struct PipeSink {
+        pipe: tokio::io::DuplexStream,
+        buffer: Vec<u8>,
+        offset: usize,
+    }
+
+    impl PipeSink {
+        fn new(pipe: tokio::io::DuplexStream) -> Self {
+            Self {
+                pipe,
+                buffer: Vec::new(),
+                offset: 0,
+            }
+        }
+    }
+
+    impl futures_util::Sink<Message> for PipeSink {
+        type Error = std::io::Error;
+
+        fn poll_ready(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn start_send(mut self: Pin<&mut Self>, item: Message) -> Result<(), Self::Error> {
+            let (kind, payload) = match item {
+                Message::Pong(payload) => (PONG_FRAME, payload.to_vec()),
+                Message::Binary(bytes) => (DATA_FRAME, bytes.to_vec()),
+                other => (DATA_FRAME, other.into_data().to_vec()),
+            };
+            self.buffer.push(kind);
+            self.buffer
+                .extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            self.buffer.extend_from_slice(&payload);
+            Ok(())
+        }
+
+        fn poll_flush(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            let this = self.as_mut().get_mut();
+            while this.offset < this.buffer.len() {
+                match Pin::new(&mut this.pipe).poll_write(cx, &this.buffer[this.offset..]) {
+                    Poll::Ready(Ok(0)) => {
+                        return Poll::Ready(Err(std::io::ErrorKind::WriteZero.into()))
+                    }
+                    Poll::Ready(Ok(count)) => this.offset += count,
+                    Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                    Poll::Pending => return Poll::Pending,
+                }
+            }
+            this.buffer.clear();
+            this.offset = 0;
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            let this = self.as_mut().get_mut();
+            Pin::new(&mut this.pipe).poll_shutdown(cx)
+        }
+    }
+
+    /// The client's frames as the loop takes them: a `futures` stream over the
+    /// test's channel. Tokio only implements `futures_util::Stream` for its
+    /// channels behind a feature this crate does not enable, and the loop only
+    /// needs `next`.
+    struct ClientFrames(mpsc::UnboundedReceiver<tokio_tungstenite::tungstenite::Result<Message>>);
+
+    impl futures_util::Stream for ClientFrames {
+        type Item = tokio_tungstenite::tungstenite::Result<Message>;
+
+        fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            self.0.poll_recv(cx)
+        }
+    }
+
+    /// Read one frame of the test's sink, kind byte first.
+    async fn read_frame(pipe: &mut tokio::io::DuplexStream) -> std::io::Result<Frame> {
+        let mut head = [0u8; 5];
+        pipe.read_exact(&mut head).await?;
+        let length = u32::from_le_bytes([head[1], head[2], head[3], head[4]]) as usize;
+        let mut payload = vec![0u8; length];
+        pipe.read_exact(&mut payload).await?;
+        Ok((head[0], payload))
+    }
+
+    /// Take the next frame the loop wrote, letting the sink write one more.
+    ///
+    /// The pull is what keeps the sink slow: the loop writes only when the test
+    /// has asked for a frame, so the pipe stays full and a send parks there.
+    async fn next_frame(
+        ask: &mpsc::UnboundedSender<()>,
+        frames: &mut mpsc::UnboundedReceiver<Frame>,
+    ) -> Option<Frame> {
+        ask.send(()).ok()?;
+        frames.recv().await
+    }
+
+    /// The real data loop, with a reader that is ready at every poll, a client
+    /// whose frames have to be handled and a sink that holds only a few bytes.
+    ///
+    /// This is the test for the arm order. The client stream and the resize arm
+    /// are polled before the reader, so the Ping and the Close are handled while
+    /// the output keeps coming. Revert the order to input, reader, resize,
+    /// client (the order before round 3) and the reader is ready at every poll,
+    /// so the client arm is never polled: the Ping is never answered and the
+    /// Close never ends the stream, and both assertions fail on their frame
+    /// budget. The resize alone would still arrive, because the chunk path takes
+    /// a changed size on its own, which is why the Ping and the Close are the
+    /// assertions that pin the order.
+    ///
+    /// Nothing here depends on the wall clock: the budgets are frame counts and
+    /// the only waits are on the pipe, the channel and the pump.
+    #[tokio::test]
+    async fn a_resize_a_ping_and_a_close_are_handled_while_the_reader_stays_ready() {
+        let inner = test_inner();
+        let block_id = "block:one";
+        let nonce = 7;
+
+        // The daemon's side: a duplex this small is already full, and a task
+        // keeps filling it, so the reader is ready at every poll.
+        let (daemon, mut feeder) = tokio::io::duplex(64);
+        feeder
+            .write_all(&[b'x'; 32])
+            .await
+            .expect("prime the duplex");
+        let feeding = tokio::spawn(async move {
+            let chunk = [b'x'; 64];
+            while feeder.write_all(&chunk).await.is_ok() {}
+        });
+
+        // The client: a Ping waits before the loop starts, and a Close is sent
+        // once the resize and the Pong have arrived.
+        let (client_tx, client) = mpsc::unbounded_channel();
+        client_tx
+            .send(Ok(Message::Ping(vec![1, 2, 3].into())))
+            .expect("queue the Ping");
+
+        // The client's sink, and the task that takes frames out of it when the
+        // test asks for one.
+        let (sink_pipe, mut drain) = tokio::io::duplex(64);
+        let (ask_tx, mut ask_rx) = mpsc::unbounded_channel::<()>();
+        let (frame_tx, mut frames) = mpsc::unbounded_channel::<Frame>();
+        let draining = tokio::spawn(async move {
+            while ask_rx.recv().await.is_some() {
+                let Ok(frame) = read_frame(&mut drain).await else {
+                    break;
+                };
+                if frame_tx.send(frame).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let (resize_tx, resize_rx) = watch::channel::<Option<Vec<u8>>>(None);
+        let apc = resize_apc(nonce, 111, 41);
+        resize_tx.send_replace(Some(apc.clone()));
+
+        let pumped = Arc::clone(&inner);
+        let mut pump = tokio::spawn(async move {
+            pump_pohunek(
+                &pumped,
+                block_id,
+                "client:test",
+                1,
+                daemon,
+                ClientFrames(client),
+                PipeSink::new(sink_pipe),
+                resize_rx,
+                SequenceState::new(),
+                None,
+            )
+            .await;
+        });
+
+        // The resize and the Ping are both waiting while the output flows.
+        let mut pong: Option<Vec<u8>> = None;
+        let mut resized = false;
+        for _ in 0..40 {
+            if pong.is_some() && resized {
+                break;
+            }
+            let Some((kind, payload)) = next_frame(&ask_tx, &mut frames).await else {
+                break;
+            };
+            match kind {
+                PONG_FRAME => pong = Some(payload),
+                DATA_FRAME if payload == apc => resized = true,
+                DATA_FRAME => {}
+                other => panic!("the loop wrote an unknown frame kind {other}"),
+            }
+        }
+        assert_eq!(
+            pong.as_deref(),
+            Some(&b"\x01\x02\x03"[..]),
+            "the Ping has to be answered while the output keeps flowing"
+        );
+        assert!(
+            resized,
+            "the resize has to go out while the output keeps flowing"
+        );
+
+        // The Close has to end the stream, still while the output flows.
+        client_tx
+            .send(Ok(Message::Close(None)))
+            .expect("queue the Close");
+        let mut closed = false;
+        for _ in 0..40 {
+            tokio::select! {
+                joined = &mut pump => {
+                    joined.expect("the pump task");
+                    closed = true;
+                    break;
+                }
+                frame = next_frame(&ask_tx, &mut frames) => {
+                    if frame.is_none() { break }
+                }
+            }
+        }
+        assert!(
+            closed,
+            "the Close has to end the stream while the output keeps flowing"
+        );
+
+        feeding.abort();
+        draining.abort();
+    }
+
+    /// The size a client asks for is parsed strictly: a missing, zero or
+    /// oversized side is refused with the number in the message instead of
+    /// being clamped to a size nobody asked for.
+    #[test]
+    fn a_resize_size_is_parsed_and_out_of_range_values_are_refused() {
+        assert_eq!(
+            dimensions(&json!({ "columns": 111, "rows": 41 })).expect("a size"),
+            (111, 41)
+        );
+        assert_eq!(
+            dimensions(&json!({ "columns": 1, "rows": 1 })).expect("the smallest size"),
+            (1, 1)
+        );
+        for args in [
+            json!({ "columns": 0, "rows": 41 }),
+            json!({ "columns": 111, "rows": 0 }),
+            json!({ "rows": 41 }),
+            json!({ "columns": 111 }),
+            json!({ "columns": 70_000, "rows": 41 }),
+            json!({ "columns": 111, "rows": 70_000 }),
+            json!({ "columns": -1, "rows": 41 }),
+            json!({ "columns": "111", "rows": 41 }),
+        ] {
+            let error = dimensions(&args).expect_err("an unusable size is refused");
+            assert_eq!(error.code, "bad_request", "{args:?}");
+        }
+        assert_eq!(
+            dimensions(&json!({ "columns": 70_000, "rows": 1 }))
+                .expect_err("too wide")
+                .message,
+            "the resize columns 70000 does not fit a terminal"
+        );
+    }
+
+    /// The refusals a person can reach from the app say what the bridge cannot
+    /// do and what to do instead, so a failed menu item is not a mystery.
+    #[test]
+    fn refusals_explain_what_the_bridge_cannot_do() {
+        let split = refusal("session.new_split");
+        assert_eq!(split.code, "refused");
+        assert!(split.message.contains("split"), "{}", split.message);
+        assert!(
+            split.message.contains("pohunek session new"),
+            "{}",
+            split.message
+        );
+        let tab = refusal("session.new_window");
+        assert!(tab.message.contains("cannot create"), "{}", tab.message);
+        let key = refusal("client.key");
+        assert!(
+            key.message.contains("cannot turn Rex key"),
+            "{}",
+            key.message
+        );
+        let other = refusal("hosts.put");
+        assert!(other.message.contains("hosts.put"), "{}", other.message);
+        assert!(
+            other
+                .message
+                .contains("refused by the bridge admission policy"),
+            "{}",
+            other.message
+        );
+    }
+
+    /// `block.event` answers focus as a no-op and refuses the input kinds with
+    /// the key-input message; it never writes into the terminal.
+    #[tokio::test]
+    async fn block_events_answer_focus_and_refuse_input() {
+        let inner = test_inner();
+        let session_id = inner.backend.sessions().await.expect("sessions")[0]
+            .id
+            .clone();
+        let block_id = inner
+            .backend
+            .model(&session_id)
+            .await
+            .expect("model")
+            .windows[0]
+            .block_id
+            .clone();
+        let mut conn = test_conn(&session_id);
+        let event = |kind: &str, payload: Value| {
+            json!({
+                "session_id": session_id,
+                "block_id": block_id,
+                "event": { "type": kind, "payload": payload },
+            })
+        };
+        let focused = handle_request(
+            &inner,
+            &mut conn,
+            "block.event",
+            &event("focus", json!({ "action": "in" })),
+        )
+        .await
+        .expect("a focus event is a no-op");
+        assert_eq!(focused, json!({}));
+        for kind in ["key", "paste", "mouse", "wheel"] {
+            let error = handle_request(&inner, &mut conn, "block.event", &event(kind, json!({})))
+                .await
+                .expect_err("an input event is refused");
+            assert_eq!(error.code, "refused", "{kind}");
+            assert!(error.message.contains("terminal input"), "{kind}");
+        }
+        assert!(
+            handle_request(
+                &inner,
+                &mut conn,
+                "block.event",
+                &json!({ "session_id": session_id, "block_id": block_id }),
+            )
+            .await
+            .is_err(),
+            "an event without a type is a bad request"
+        );
+        let unknown = handle_request(
+            &inner,
+            &mut conn,
+            "block.event",
+            &event("teleport", json!({})),
+        )
+        .await
+        .expect_err("an event type nobody knows is a bad request");
+        assert_eq!(unknown.code, "bad_request");
+    }
+
+    /// The window a client focused is what that client's view reports, and a
+    /// window that is not in the session falls back to the tree's own.
+    #[test]
+    fn a_focused_window_is_what_the_view_reports_for_that_client() {
+        let model = Model {
+            id: "session:test".to_string(),
+            label: "test".to_string(),
+            active_window: "window:one".to_string(),
+            windows: vec![
+                Window {
+                    id: "window:one".to_string(),
+                    label: "one".to_string(),
+                    block_id: "block:one".to_string(),
+                    title: "one".to_string(),
+                    layer_id: "layer:one".to_string(),
+                },
+                Window {
+                    id: "window:two".to_string(),
+                    label: "two".to_string(),
+                    block_id: "block:two".to_string(),
+                    title: "two".to_string(),
+                    layer_id: "layer:two".to_string(),
+                },
+            ],
+        };
+        assert_eq!(
+            view_json(&model, 1, None)["active_window_id"],
+            json!("window:one")
+        );
+        assert_eq!(
+            view_json(&model, 1, Some("window:two"))["active_window_id"],
+            json!("window:two")
+        );
+        assert_eq!(
+            view_json(&model, 1, Some("window:gone"))["active_window_id"],
+            json!("window:one"),
+            "a window outside the session falls back to the tree's own"
+        );
+    }
+
+    /// The client-local methods answer from the bridge's own state, and the
+    /// host-facing reads carry what the schemas require.
+    #[tokio::test]
+    async fn the_client_local_methods_answer_without_widening_anything() {
+        let inner = test_inner();
+        let session_id = inner.backend.sessions().await.expect("sessions")[0]
+            .id
+            .clone();
+        let model = inner.backend.model(&session_id).await.expect("model");
+        let window_id = model.windows[0].id.clone();
+        let mut conn = test_conn(&session_id);
+        conn.peer = Some(admission::PeerCtx {
+            pid: 4242,
+            uid: 1000,
+            cgroup_path: None,
+            logind: None,
+        });
+
+        let focused = handle_request(
+            &inner,
+            &mut conn,
+            "session.focus_window",
+            &json!({ "session_id": session_id, "window_id": window_id }),
+        )
+        .await
+        .expect("focus_window is a local answer");
+        assert_eq!(focused["revision"], json!(0), "a no-op keeps the revision");
+        assert_eq!(conn.active_window.as_deref(), Some(window_id.as_str()));
+
+        let status = handle_request(&inner, &mut conn, "server.status", &json!({}))
+            .await
+            .expect("server.status is served");
+        for field in [
+            "pid",
+            "instance_id",
+            "started_at",
+            "exit_empty",
+            "session_count",
+            "config",
+        ] {
+            assert!(status.get(field).is_some(), "server.status needs {field}");
+        }
+        assert_eq!(status["session_count"], json!(1));
+        assert_eq!(
+            status["listeners"][0]["transport"],
+            json!("unix"),
+            "a listener names its endpoint and transport, as the schema requires"
+        );
+
+        let whoami = handle_request(&inner, &mut conn, "server.whoami", &json!({}))
+            .await
+            .expect("server.whoami is served");
+        assert_eq!(whoami["principal"]["kind"], json!("peer"));
+        assert_eq!(whoami["principal"]["uid"], json!(1000));
+        assert_eq!(whoami["principal"]["display"], json!("uid 1000"));
+
+        let hosts = handle_request(&inner, &mut conn, "hosts.list", &json!({}))
+            .await
+            .expect("hosts.list is served");
+        assert_eq!(hosts["hosts"], json!([]));
+        assert_eq!(hosts["hash"], json!(EMPTY_HOSTS_HASH));
+
+        let ports = handle_request(
+            &inner,
+            &mut conn,
+            "block.method",
+            &json!({
+                "session_id": session_id,
+                "block_id": model.windows[0].block_id,
+                "method": "ports",
+                "args": {},
+            }),
+        )
+        .await
+        .expect("ports is served");
+        assert_eq!(ports["status"], json!("unsupported"));
+        assert_eq!(ports["ports"], json!([]));
+        assert_eq!(ports["processes"], json!([]));
     }
 }

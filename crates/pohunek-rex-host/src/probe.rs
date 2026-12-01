@@ -38,7 +38,7 @@ pub async fn run(
     write: Option<&str>,
 ) -> Result<()> {
     std::fs::create_dir_all(out).with_context(|| format!("failed to create {}", out.display()))?;
-    crate::log::init(&out.join("frames.jsonl"))?;
+    crate::log::init(&out.join("frames.jsonl"), "debug")?;
 
     let mut control = Control::connect(rex_socket, "rex.control.v1").await?;
     control.send(json!({ "type": "hello" })).await?;

@@ -223,6 +223,7 @@ or invalid: there is no default for a security-relevant value.
 | `live_scope_timeout_secs` | Seconds the live-session-scope check may wait for one connection (at least 1). |
 | `pohunek_socket` | Pohunek daemon socket, or `auto` (the default) for `$XDG_RUNTIME_DIR/pohunek/daemon.sock`. |
 | `fake` | `true` answers with the fixed spike session instead of Pohunek. A development aid; a deployment leaves it `false`. |
+| `log_level` | `debug`, `info`, `warn` or `error`; defaults to `info`. `info` records one line per request. `debug` also records the kind of every `block.event`, with the names of its payload fields and never their values, and every HTTP request, which is what a diagnosis of Rex.app's own behaviour needs. |
 
 ### Enable it (owner)
 
@@ -260,6 +261,67 @@ On the Mac, add the bridge as a Rex host through the CLI the app bundles:
 The path after the port is the socket on the Linux host. `rex hosts check` must
 show `pohunek` as `reachable`; opening it in Rex.app lists the Pohunek roots as
 sessions.
+
+### What Rex.app can do through this host
+
+A Pohunek session is one Rex window with one terminal block, so the host answers
+reads and the terminal's own methods, and refuses everything that would create,
+close or reconfigure a Pohunek session. A refused call comes back with a message
+that says what to do instead, because Rex.app shows it.
+
+| Method | Answer |
+| --- | --- |
+| `session.list`, `session.view`, `session.bootstrap`, `session.attach`, `session.list_blocks`, `session.describe_block`, `session.own_block`, `target.resolve` | Served from the Pohunek tree. |
+| `block.method` `format`, `size`, `title`, `pwd`, `process`, `program_status`, `set_theme` | Served; `process`, `program_status`, `pwd` and `title` report nothing, because the bridge does not map Pohunek's activity or process data yet. |
+| `block.method` `write` | Served: bytes go to the session's data stream, or to `session.input` when no stream is open. |
+| `block.method` `resize` | Served: resizes the Pohunek session and announces the new size on every open data stream of the block. |
+| `block.method` `ports` | `{"status": "unsupported", "ports": [], "processes": []}`: the bridge cannot read the listening sockets of a Pohunek session, and the schema has a value for that. |
+| `block.event` `focus` | A no-op. |
+| `block.event` `key`, `paste`, `mouse`, `wheel`, `client.key` | Refused: the bridge writes bytes and is not a terminal emulator, so it cannot turn a key event into the escape sequence the program expects. Type through `pohunek attach` on Linux; the same screen shows here. With `log_level = "debug"` the log records each event's kind and the names of its payload fields, so which kinds Rex.app sends stays measurable without recording what was typed. |
+| `session.focus_window`, `session.focus_block` | Answered locally: the bridge keeps no focus of its own, so it remembers the window for that client's `session.view` and returns the session's revision. |
+| `server.status`, `server.whoami`, `server.version`, `hosts.list`, `block_creator.list`, `client.keymap` | Served from the bridge's own state: the bootstrap status object, the admitted peer, this build, an empty host list with its hash, one terminal creator, an empty keymap. |
+| `session.new_split`, `session.new_window`, `session.new_block`, `session.create`, `session.destroy`, `session.close_*`, `session.move_*`, `session.set_*`, `hosts.put`, `server.config_reload`, `server.stop`, `com.superlogical.fs.*` | Refused. A split or a new tab would create a block on the host, and each Pohunek session is already one block: create the session on Linux with `pohunek session new` and it appears as its own window. |
+
+#### Resize, and what two clients do to one PTY
+
+The Rex terminal stream carries the host's `resize` message right after the
+snapshot and another each time the size changes. That second message is what
+moves a Rex.app grid: a client that never receives one keeps drawing the size it
+opened the stream with, so the terminal stays narrow while the PTY itself is
+resized. The bridge therefore announces every applied resize on every data
+stream of the block, placed between complete escape sequences and between
+complete UTF-8 characters, so it cannot land inside a program's own sequence or
+split a character.
+
+A message that is due while a sequence is open waits for the next bytes that end
+it, which is usually the same chunk. The wait is bounded by quiet time, not by
+the time the message has been due: if the stream has been quiet for a second
+while a sequence is open, the bridge cancels that sequence with CAN, the byte
+that ends one without a final byte, and sends the size, so the grid does not stay
+stale while the program is silent. A program that is still writing is never cut,
+which matters because a long OSC 52, OSC 1337 or sixel payload can take longer
+than that to reach a slow client; the bound is only reached once the bytes stop
+coming. The rest of a cancelled sequence is drawn by the terminal as text, which
+is the price of ending it; that only happens to a program that stopped writing in
+the middle of one. Cancelling a sequence changes nothing about the terminal's own
+state: the application cursor keys, the keypad mode, bracketed paste and the
+other modes the program set stay exactly as they were, because the bridge only
+ever writes the cancel byte and the size, never a mode change. A stream that
+opens while a resize is in flight corrects itself right away: the bridge
+remembers the last size it applied to each block, with a stamp, so a stream that
+announced a size from before the resize learns about the newer one and draws it.
+That memory is kept for the blocks the bridge touched rather than for the streams
+showing them, because a stream that is still opening is not yet counted as one.
+
+A Pohunek PTY has one size, shared by every client attached to it, exactly as it
+is for two `pohunek attach` clients: the last `resize` wins and
+`pohunek session list` shows that size. With two Rex.app windows on the same
+block, or with a local `pohunek attach` open as well, the last client that asks
+wins, and the bridge tells its own streams so both Rex grids follow. A resize
+made by a client outside the bridge (`pohunek session resize`, or another
+`pohunek attach`) is not pushed to Rex.app, because the daemon's attach stream
+carries no size changes; Rex.app follows it the next time it asks for its own
+size, which it does when its window changes.
 
 ## Rex host spike
 

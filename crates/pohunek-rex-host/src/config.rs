@@ -43,11 +43,26 @@ pub struct Config {
     /// development aid for the manual checks; a deployment leaves it false.
     #[serde(default)]
     pub fake: bool,
+    /// How much the log records: `debug`, `info`, `warn` or `error`. `info`
+    /// records one line per request; `debug` also records the kind of every
+    /// `block.event` (never its payload) and every HTTP request, which is what
+    /// a diagnosis of Rex.app's own behaviour needs.
+    #[serde(default = "default_log_level")]
+    pub log_level: String,
 }
 
 fn default_pohunek_socket() -> String {
     POHUNEK_SOCKET_AUTO.to_owned()
 }
+
+fn default_log_level() -> String {
+    LOG_LEVEL_INFO.to_owned()
+}
+
+/// The log level a config without `log_level` gets.
+pub const LOG_LEVEL_INFO: &str = "info";
+/// The log levels a config may name.
+pub const LOG_LEVELS: [&str; 4] = ["debug", "info", "warn", "error"];
 
 /// The runtime directory the deployment puts the bridge socket in:
 /// `$XDG_RUNTIME_DIR/pohunek-rex`. `None` when `XDG_RUNTIME_DIR` is unset.
@@ -106,6 +121,13 @@ impl Config {
         if self.pohunek_socket != POHUNEK_SOCKET_AUTO {
             require_absolute("pohunek_socket", Path::new(&self.pohunek_socket))?;
         }
+        if !LOG_LEVELS.contains(&self.log_level.as_str()) {
+            bail!(
+                "log_level must be one of {}; it is {:?}",
+                LOG_LEVELS.join(", "),
+                self.log_level
+            );
+        }
         Ok(())
     }
 
@@ -155,6 +177,7 @@ mod tests {
             live_scope_timeout_secs: 5,
             pohunek_socket: "auto".to_owned(),
             fake: false,
+            log_level: "info".to_owned(),
         }
     }
 
@@ -217,6 +240,26 @@ mod tests {
         config.live_scope_timeout_secs = 0;
         let text = config.to_toml().expect("render");
         assert!(parse(&text).is_err());
+    }
+
+    #[test]
+    fn a_missing_log_level_defaults_to_info_and_a_known_one_is_kept() {
+        let text = r#"
+            socket = "/run/user/1000/pohunek-rex/bridge.sock"
+            log_dir = "/home/u/.local/state/pohunek-rex/logs"
+            snapshot_file = "/home/u/.local/state/pohunek-rex/snapshot.ghostsnap"
+            allow_remote_host = ["203.0.113.7"]
+            live_scope_timeout_secs = 5
+        "#;
+        assert_eq!(parse(text).expect("a default level").log_level, "info");
+        let mut config = base();
+        config.log_level = "debug".to_owned();
+        let text = config.to_toml().expect("render");
+        assert_eq!(parse(&text).expect("a known level").log_level, "debug");
+        config.log_level = "trace".to_owned();
+        let text = config.to_toml().expect("render");
+        let error = parse(&text).expect_err("an unknown level");
+        assert!(error.to_string().contains("log_level"), "{error}");
     }
 
     #[test]

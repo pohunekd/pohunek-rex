@@ -98,13 +98,28 @@ fn methods() -> Vec<Value> {
             }),
         ),
         method(
+            "server.status",
+            "Report the bridge's identity, session count and configuration, the way a client reads it before it records a host.",
+            json!({ "type": "object", "additionalProperties": false }),
+            json!({ "type": "object" }),
+        ),
+        method(
+            "server.whoami",
+            "Report how the bridge identified this client: the admitted peer.",
+            json!({ "type": "object", "additionalProperties": false }),
+            json!({ "type": "object" }),
+        ),
+        method(
             "hosts.list",
-            "List the other Rex servers this one knows. This bridge knows none.",
+            "List the other Rex servers this one knows. This bridge knows none, so the list is empty and `hash` names that empty list.",
             json!({ "type": "object", "additionalProperties": false }),
             json!({
                 "type": "object",
-                "properties": { "hosts": { "type": "array" } },
-                "required": ["hosts"]
+                "properties": {
+                    "hosts": { "type": "array" },
+                    "hash": { "type": "string" }
+                },
+                "required": ["hosts", "hash"]
             }),
         ),
         method(
@@ -197,6 +212,61 @@ fn methods() -> Vec<Value> {
                 },
                 "required": ["client_id", "view"]
             }),
+        ),
+        method(
+            "session.focus_window",
+            "Make a window active. Focus is client-local here: one Pohunek session is one Rex window, so the bridge keeps nothing to move.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "window_id": { "type": ["string", "null"] }
+                },
+                "required": ["session_id", "window_id"]
+            }),
+            json!({
+                "type": "object",
+                "properties": { "revision": { "type": "integer", "minimum": 0 } },
+                "required": ["revision"]
+            }),
+        ),
+        method(
+            "session.focus_block",
+            "Focus a block. Focus is client-local here: one Pohunek session is one Rex window, so the bridge keeps nothing to move.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "block_id": { "type": ["string", "null"] }
+                },
+                "required": ["session_id", "block_id"]
+            }),
+            json!({
+                "type": "object",
+                "properties": { "revision": { "type": "integer", "minimum": 0 } },
+                "required": ["revision"]
+            }),
+        ),
+        method(
+            "block.event",
+            "Send an input event to a block. A `focus` event is answered as a no-op; key, paste, mouse and wheel events are refused, because the bridge cannot turn them into terminal input.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "block_id": { "type": "string" },
+                    "event": {
+                        "type": "object",
+                        "properties": {
+                            "type": { "type": "string" },
+                            "payload": {}
+                        },
+                        "required": ["type"]
+                    }
+                },
+                "required": ["session_id", "block_id", "event"]
+            }),
+            json!({ "type": "object", "additionalProperties": false }),
         ),
         method(
             "session.view",
@@ -458,7 +528,7 @@ fn terminal_methods() -> Vec<Value> {
         ),
         block_method(
             "resize",
-            "Record the size the client asks for.",
+            "Request a size for the terminal. The bridge resizes the Pohunek session and announces the new size on every open data stream of the block.",
             json!({
                 "type": "object",
                 "properties": {
@@ -473,9 +543,36 @@ fn terminal_methods() -> Vec<Value> {
         ),
         block_method(
             "size",
-            "The size the last resize asked for.",
+            "The terminal's size, in cells and pixels, as the Pohunek session reports it.",
             json!({ "type": "object", "additionalProperties": false }),
-            json!({ "type": "object" }),
+            json!({
+                "type": "object",
+                "properties": {
+                    "columns": { "type": "integer" },
+                    "rows": { "type": "integer" },
+                    "cell_width_px": { "type": "integer" },
+                    "cell_height_px": { "type": "integer" },
+                    "owner": { "type": ["null", "string"] },
+                    "desired": { "type": "array" }
+                },
+                "required": ["columns", "rows"]
+            }),
+        ),
+        block_method(
+            "ports",
+            "The TCP ports the programs in the terminal listen on. The bridge cannot read them, so it answers `unsupported` with an empty list.",
+            json!({ "type": "object", "additionalProperties": false }),
+            json!({
+                "type": "object",
+                "properties": {
+                    "status": { "type": "string" },
+                    "ports": { "type": "array" },
+                    "processes": { "type": "array" },
+                    "truncated": { "type": "boolean" },
+                    "id": { "type": "integer" }
+                },
+                "required": ["status", "ports", "processes"]
+            }),
         ),
         block_method(
             "format",
