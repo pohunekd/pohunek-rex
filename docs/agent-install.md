@@ -21,7 +21,7 @@ Before you change anything, check every precondition and stop at the first one t
 
 1. The host is Linux and systemd is the init: uname -s prints Linux, and systemctl --user show-environment succeeds.
 2. XDG_RUNTIME_DIR is set to an absolute path: echo "${XDG_RUNTIME_DIR:-unset}" does not print unset.
-3. git, cargo, rustc, rex and pohunek are on PATH: command -v git cargo rustc rex pohunek resolves each one. The rex CLI must be 0.1.0-preview.25; install below fails with the lab server log if it is not.
+3. git, cargo, rustc, cc, rex and pohunek are on PATH: command -v git cargo rustc cc rex pohunek resolves each one. The rex CLI must be 0.1.0-preview.25, which a Linux host gets from Superlogical; check it with rex --version before running install. install does not compare the Rex version: it records whatever api_revision the lab server reports (install.rs:131-136), and doctor's rex api line is the check that fails when the recorded revision is not 24 (doctor.rs:546), so a wrong Rex usually installs cleanly and fails later in doctor.
 4. The Pohunek daemon answers as this user: pohunek session list --json prints a JSON object with an ok value and no err.
 5. The owner has given you the remote IP address the Mac's ssh login comes from. There is no default and no way to discover it. If it is missing, stop and ask for it.
 6. You know the absolute path of the rex CLI. Pass it as --rex; do not rely on PATH inside the install.
@@ -33,7 +33,7 @@ cd pohunek-rex
 git switch --detach dcf6dd1b63c62b36e79ceaf6b73ed1e329fbfcca
 sha256sum Cargo.lock
 cargo build --locked --release -p pohunek-rex-host
-install -m 0755 target/release/pohunek-rex-host ~/.local/bin/pohunek-rex-host
+install -D -m 0755 target/release/pohunek-rex-host ~/.local/bin/pohunek-rex-host
 ~/.local/bin/pohunek-rex-host install --allow-remote-host <the owner's remote IP> --live-scope-timeout 5 --rex <absolute path to rex>
 systemctl --user link ~/.config/pohunek-rex-host/pohunek-rex-host.service
 systemctl --user daemon-reload
@@ -45,7 +45,7 @@ The sha256sum line must print e8bcde9e55c7a29df362f8935fbec3a726943fa09398c58cb1
 
 Success is all of the following:
 - The last doctor run exits 0.
-- Every doctor line starts with "ok".
+- Every check line starts with "ok".
 - The last doctor line is "ok: the deployment is ready".
 - The unit line says the unit names ~/.local/bin/pohunek-rex-host and that it is this build.
 - The admission line says logind is available and names the owner's IP.
@@ -56,18 +56,19 @@ If something fails:
 - A doctor "fail" line names the check and the fix. Apply the fix it names and run doctor again.
 - admission says libsystemd.so.0 did not load: the host lacks libsystemd. Report it; do not edit the config to weaken the gate.
 - pohunekd fails: the daemon is not running or XDG_RUNTIME_DIR is wrong. Report the socket path it names.
-- rex api fails: the rex CLI is not 0.1.0-preview.25. Report the version it names.
-- unit fails: the unit names a different binary. Copy the binary again and re-run install from ~/.local/bin/pohunek-rex-host. Do not edit the unit by hand.
+- rex api fails: the recorded revision is not 24, which means the rex CLI is not 0.1.0-preview.25. Report the revision it names.
+- unit fails: the unit names a different binary. Copy the binary again with the exact command doctor prints, `install -m 0755 <the build running doctor> ~/.local/bin/pohunek-rex-host` (doctor.rs:424-430). Do not re-run install: it refuses an existing config (install.rs:116-121), and the config exists by now. Do not edit the unit by hand.
 - service or fresh fails because the unit is not running yet: that is not a failure for you. Report it and leave it to the owner.
 - For anything else, stop and report: the failing line, the last 20 lines of journalctl --user -u pohunek-rex-host.service -n 20, and the last 20 lines of ${XDG_STATE_HOME:-$HOME/.local/state}/pohunek-rex-host/logs/bridge.jsonl if it exists.
 
 When you are done, report:
 - the host, the user, the socket path, and the allowlisted IP or IPs
 - the full output of the last doctor run and its exit status
-- the exact ssh:// line install printed
-- the commands the owner still runs:
-  systemctl --user enable --now pohunek-rex-host.service
-  rex hosts add pohunek <the ssh:// line>
-  rex hosts check
+- the ssh:// line install printed, with the three placeholders filled in: user from id -un, host and sshd port from the owner. install prints the line with literal <user>@<host>:<port> placeholders (install.rs:385); only the socket path is real. Report the filled-in line, for example ssh://you@host:22/run/user/1000/pohunek-rex/bridge.sock.
+- the commands the owner still runs on the Mac, with the CLI bundled in Rex.app (not a bare rex, which on the Linux host would talk to the wrong Rex server):
+  systemctl --user enable --now pohunek-rex-host.service   (on the Linux host, as the owner)
+  "/Users/<you>/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex" hosts add pohunek <the filled-in ssh:// line>   (on the Mac)
+  "/Users/<you>/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex" hosts check   (on the Mac)
+  Note: rex hosts add and rex hosts check have not been run against a live Rex.app in this repository's history (docs/spike-d.md:291-292 still lists the hosts add check as an open phase-2 condition), so their output, including the reachable state, is unverified; running them on the Mac and recording the output is what would verify them.
 - anything you could not check or verify
 ```

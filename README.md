@@ -35,7 +35,7 @@ here follows "latest".
 | Dependency tree | `Cargo.lock`, sha256 `e8bcde9e55c7a29df362f8935fbec3a726943fa09398c58cb182dbfa2e58c25a` | `sha256sum Cargo.lock`, and `--locked` on every cargo command |
 | Rust | `1.99.0` | `rust-toolchain.toml`; rustup selects it inside the checkout |
 | Pohunek CLI and daemon | `0.45.0` | `pohunek-client` and `pohunek-protocol` are pinned to tag `v0.45.0`, revision `b7e45fcb84dbb747912201af6ffe863a77b449a3`, in `Cargo.lock`; `doctor`'s `pohunekd` line prints the daemon version and protocol |
-| Rex CLI and server | `0.1.0-preview.25`, API revision `24` | `install` records the revision the lab server reports; `doctor`'s `rex api` line fails unless it is `24` |
+| Rex CLI and server | `0.1.0-preview.25`, API revision `24` | `rex --version` prints `0.1.0-preview.25` (a Linux host gets Rex from Superlogical); `install` records the revision the lab server reports without comparing it (`install.rs:131-136`); `doctor`'s `rex api` line is the one that fails unless the recorded revision is `24` (`doctor.rs:546`) |
 | The host bridge binary | not published; built from the commit above | `cargo build --locked --release -p pohunek-rex-host` |
 
 There is no release download and no image for the bridge. It is `publish = false`,
@@ -67,17 +67,22 @@ same-host shape described further down.
 - `pohunekd` `0.45.0` running as the same user, with `XDG_RUNTIME_DIR` set, which
   is how Pohunek finds its socket. `pohunek session list --json` must answer with
   a JSON object that has an `ok` value and no `err`.
-- The `rex` CLI `0.1.0-preview.25` on the host. `install` starts a private lab Rex
-  server to generate the snapshot and asks it for its API revision, so without
-  `rex` there is nothing to generate.
-- Rust `1.99.0` and `git`. With rustup, `rust-toolchain.toml` selects the
-  toolchain inside the checkout.
+- The `rex` CLI `0.1.0-preview.25` on the host, from Superlogical. `install` starts a
+  private lab Rex server to generate the snapshot and records the API revision it
+  reports, without comparing it; only `doctor`'s `rex api` line compares the recorded
+  revision with `24`, so a wrong Rex usually installs cleanly and fails later in
+  `doctor`. Without `rex` there is nothing to generate.
+- Rust `1.99.0`, `git` and a C linker (`cc`); `cargo build` needs the linker. With
+  rustup, `rust-toolchain.toml` selects the toolchain inside the checkout.
 - An ssh login from a known remote address: the IP the Mac's ssh connection comes
   from. The gate refuses loopback, the host's own addresses and anything not on
   the allowlist, and logind must say the login came from `sshd`. A console login,
   or a shell started from one, is refused by design.
-- The `ssh://` line `install` prints is the one to paste on the Mac. It contains
-  the real uid, for example `ssh://you@host:22/run/user/1000/pohunek-rex/bridge.sock`.
+- The `ssh://` line `install` prints is the one to paste on the Mac. Only the socket
+  path in it is real: the line is `ssh://<user>@<host>:<port>/run/user/<uid>/pohunek-rex/bridge.sock`
+  with literal `<user>@<host>:<port>` placeholders, so fill in the user (`id -un`),
+  the host and the sshd port before using it, for example
+  `ssh://you@host:22/run/user/1000/pohunek-rex/bridge.sock`.
 
 ### Step 1: build the bridge from the pinned commit
 
@@ -89,8 +94,8 @@ cargo build --locked --release -p pohunek-rex-host
 ```
 
 `--locked` keeps the dependency tree at the `Cargo.lock` above. Success is
-`target/release/pohunek-rex-host` existing and `--help` printing the four
-subcommands `probe`, `serve`, `install` and `doctor`.
+`target/release/pohunek-rex-host` existing and `--help` printing the five
+subcommands `probe`, `serve`, `install`, `doctor` and `help`.
 
 ### Step 2: install it
 
@@ -98,7 +103,7 @@ Put the binary where the unit will name it, and run `install` from that exact
 path, because the unit's `ExecStart` is the binary `install` was run from:
 
 ```sh
-install -m 0755 target/release/pohunek-rex-host ~/.local/bin/pohunek-rex-host
+install -D -m 0755 target/release/pohunek-rex-host ~/.local/bin/pohunek-rex-host
 ~/.local/bin/pohunek-rex-host install \
     --allow-remote-host 203.0.113.7 \
     --allow-remote-host 2001:db8::1 \
@@ -119,7 +124,10 @@ existing config is refused.
 Success looks like a block that starts with `Installed:` and names the config,
 snapshot, revision, log dir, socket and unit, then prints the `ssh://` line for
 the Mac. If it fails with `the lab Rex server exited` or `failed to run ... server
-run`, the `rex` CLI is not `0.1.0-preview.25` or is not on `PATH`.
+run`, the `rex` CLI is not `0.1.0-preview.25` or is not on `PATH` (`install.rs:207`).
+A wrong Rex version usually does not fail here: `install` records whatever
+`api_revision` the lab server reports (`install.rs:131-136`), and `doctor`'s `rex api`
+line is the check that fails when it is not `24` (`doctor.rs:546`).
 
 ### Step 3: link and enable the unit (owner)
 
@@ -129,8 +137,12 @@ systemctl --user daemon-reload
 systemctl --user enable --now pohunek-rex-host.service
 ```
 
-`install` writes the unit but does not install it. An agent stops before this
-step and hands these three commands to the owner.
+`install` writes the unit but does not install it, and it never writes into the
+systemd unit directory (`install.rs:5-6`). The prompt in
+[docs/agent-install.md](docs/agent-install.md) has the agent run `link` and
+`daemon-reload` itself and stop before `enable --now`; this README and the prompt
+agree on that boundary: the agent links, the owner enables. Hand these three
+commands to the owner when you do this by hand:
 
 ### Step 4: prove it
 
@@ -138,7 +150,7 @@ step and hands these three commands to the owner.
 ~/.local/bin/pohunek-rex-host doctor --config ~/.config/pohunek-rex-host/config.toml
 ```
 
-Success is exit 0, every line starting with `ok`, and the last line
+Success is exit 0, every check line starting with `ok`, and the last line
 
 ```text
 ok: the deployment is ready
@@ -167,8 +179,14 @@ REX="/Users/<you>/Library/Application Support/com.superlogical.rex/RexServer/Ver
 "$REX" hosts check
 ```
 
-Use the exact `ssh://` line `install` printed for the second command. Success is
-`hosts check` listing `pohunek` as `reachable`, and opening it in Rex.app listing
+Use the `ssh://` line `install` printed for the second command, with the three
+placeholders filled in (user from `id -un`, host and sshd port from the owner);
+report the filled-in line back. The two `rex hosts` commands themselves have not
+been run against a live Rex.app in this repository's history (`docs/spike-d.md:291-292`
+still lists the `hosts add` check as an open phase-2 condition); what would verify
+them is running `"$REX" hosts add pohunek <filled-in ssh:// line>` and `"$REX" hosts check`
+on the Mac and recording the output. Success, once verified, is `hosts check`
+listing `pohunek` as `reachable`, and opening it in Rex.app listing
 the Pohunek roots as sessions. Picking one attaches it in a window, and typing
 goes into the session's PTY.
 
@@ -211,7 +229,9 @@ bridge path above.
 coding agent (Claude Code, Pi, Codex, and so on). It makes the agent check the
 preconditions, build the pinned commit, run `install`, link the unit, prove the
 result with `doctor`, and report. It stops before enabling the unit, which stays
-the owner's step.
+the owner's step. Linking the unit (`systemctl --user link` + `daemon-reload`) is
+the agent's step in the prompt, so the prompt and this file agree: the agent links,
+the owner enables.
 
 ## The Lua extension: a Rex server and Pohunek on one host
 
@@ -473,9 +493,9 @@ not the config, not the snapshot, not the recorded API revision, not the unit.
 ```sh
 cd <the checkout>
 git fetch origin
-git switch --detach dcf6dd1b63c62b36e79ceaf6b73ed1e329fbfcca
+git switch --detach <new pin>
 cargo build --locked --release -p pohunek-rex-host
-install -m 0755 target/release/pohunek-rex-host ~/.local/bin/pohunek-rex-host
+install -D -m 0755 target/release/pohunek-rex-host ~/.local/bin/pohunek-rex-host
 systemctl --user restart pohunek-rex-host.service
 ~/.local/bin/pohunek-rex-host doctor --config ~/.config/pohunek-rex-host/config.toml
 ```
@@ -499,10 +519,15 @@ On the Mac, add the bridge as a Rex host through the CLI the app bundles:
 
 ```sh
 "/Users/<you>/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex" \
-    hosts add pohunek ssh://<user>@<host>:<port>/run/user/1000/pohunek-rex/bridge.sock
+    hosts add pohunek ssh://<user>@<host>:<port>/run/user/<uid>/pohunek-rex/bridge.sock
 ```
 
-The path after the port is the socket on the Linux host. `rex hosts check` must
+The path after the port is the socket on the Linux host, with the uid the host
+reports (`id -u`); the `<user>@<host>:<port>` part is a placeholder to fill in.
+`rex hosts check` has not been run against a live Rex.app in this repository's
+history, so its `reachable` output is unverified; what would verify it is running
+the bundled CLI's `hosts add` with a filled-in line and then `hosts check` on the
+Mac. Once verified, `hosts check` must
 show `pohunek` as `reachable`; opening it in Rex.app lists the Pohunek roots as
 sessions.
 
