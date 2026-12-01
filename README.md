@@ -303,10 +303,15 @@ which matters because a long OSC 52, OSC 1337 or sixel payload can take longer
 than that to reach a slow client; the bound is only reached once the bytes stop
 coming. The rest of a cancelled sequence is drawn by the terminal as text, which
 is the price of ending it; that only happens to a program that stopped writing in
-the middle of one. A stream that opens while a resize is in flight corrects itself
-right away: the bridge remembers the last size it applied to each block, with a
-stamp, so a stream that announced a size from before the resize learns about the
-newer one and draws it.
+the middle of one. Cancelling a sequence changes nothing about the terminal's own
+state: the application cursor keys, the keypad mode, bracketed paste and the
+other modes the program set stay exactly as they were, because the bridge only
+ever writes the cancel byte and the size, never a mode change. A stream that
+opens while a resize is in flight corrects itself right away: the bridge
+remembers the last size it applied to each block, with a stamp, so a stream that
+announced a size from before the resize learns about the newer one and draws it.
+That memory is kept for the blocks the bridge touched rather than for the streams
+showing them, because a stream that is still opening is not yet counted as one.
 
 A Pohunek PTY has one size, shared by every client attached to it, exactly as it
 is for two `pohunek attach` clients: the last `resize` wins and

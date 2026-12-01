@@ -213,8 +213,8 @@ impl ResizeSlots {
         );
     }
 
-    fn release(&mut self, connection: u64) -> Option<String> {
-        self.slots.remove(&connection).map(|slot| slot.block_id)
+    fn release(&mut self, connection: u64) {
+        self.slots.remove(&connection);
     }
 }
 
@@ -265,25 +265,14 @@ impl Inner {
             .bind(connection, block_id, nonce, sender);
     }
 
-    /// Drop the announcer of one data connection, and the remembered size of a
-    /// block no stream shows any more.
+    /// Drop the announcer of one data connection.
+    ///
+    /// The remembered size of the block stays: a stream that is opening at this
+    /// moment already holds its stamp but has no slot yet, so it is not counted
+    /// as a watcher and must still find the size that landed in that window.
+    /// The map grows with the blocks the bridge touched, not with the streams.
     fn release_resize(&self, connection: u64) {
-        let block_id = self.resizes.lock().expect("resizes").release(connection);
-        // The log exists so a stream that opens while a resize is in flight can
-        // correct itself; with no stream of the block left it has no reader, and
-        // a new stream reads the size from the backend anyway.
-        if let Some(block_id) = block_id {
-            let still_watched = self
-                .resizes
-                .lock()
-                .expect("resizes")
-                .slots
-                .values()
-                .any(|slot| slot.block_id == block_id);
-            if !still_watched {
-                self.sizes.lock().expect("sizes").remove(&block_id);
-            }
-        }
+        self.resizes.lock().expect("resizes").release(connection);
     }
 
     /// Announce a terminal size on every data stream that shows the block.
@@ -1904,7 +1893,10 @@ async fn data_connection(
             let mut last_chunk = Instant::now();
             loop {
                 // A ready reader always wins over the hold timer, so the
-                // abort cannot happen while bytes are arriving.
+                // abort cannot happen while bytes are arriving; the arms that
+                // carry what the client and the announcer have to say are
+                // polled before it, so a program that outruns a slow client
+                // cannot starve them either.
                 tokio::select! {
                     biased;
                     input = input_rx.recv() => {
@@ -1915,6 +1907,20 @@ async fn data_connection(
                         }
                         tracing::info!(event = "data.input", block_id = %ticket.block_id, bytes = count, "typed");
                     }
+                    message = stream.next() => {
+                        match message {
+                            Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                            Some(Ok(Message::Ping(payload))) => { let _ = sink.send(Message::Pong(payload)).await; }
+                            Some(Ok(_)) => {}
+                        }
+                    }
+                    received = resize_rx.changed() => {
+                        if received.is_err() { break }
+                        take_resize(&mut resize_rx, &mut pending);
+                        if !flush_resizes(&mut sink, &mut vt, &mut pending, last_chunk, false).await {
+                            break;
+                        }
+                    }
                     read = pohunek.read(&mut buffer) => {
                         match read {
                             Ok(0) => {
@@ -1923,6 +1929,13 @@ async fn data_connection(
                             }
                             Ok(count) => {
                                 last_chunk = Instant::now();
+                                // The resize arm below is polled only when the
+                                // reader has nothing, so a size that arrived
+                                // while this loop was busy sending is taken
+                                // here; otherwise a program that outruns a slow
+                                // client would hold the size back until it
+                                // paused.
+                                take_changed_resize(&mut resize_rx, &mut pending);
                                 // A message that was due before this chunk goes
                                 // first, then the chunk, and then whatever the
                                 // chunk itself made due: a chunk that ends a
@@ -1943,20 +1956,6 @@ async fn data_connection(
                                 tracing::info!(event = "data.stream_error", block_id = %ticket.block_id, error = %error);
                                 break;
                             }
-                        }
-                    }
-                    received = resize_rx.changed() => {
-                        if received.is_err() { break }
-                        take_resize(&mut resize_rx, &mut pending);
-                        if !flush_resizes(&mut sink, &mut vt, &mut pending, last_chunk, false).await {
-                            break;
-                        }
-                    }
-                    message = stream.next() => {
-                        match message {
-                            Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
-                            Some(Ok(Message::Ping(payload))) => { let _ = sink.send(Message::Pong(payload)).await; }
-                            Some(Ok(_)) => {}
                         }
                     }
                     _ = hold_deadline(&pending, last_chunk) => {
@@ -1993,6 +1992,21 @@ fn take_resize(rx: &mut watch::Receiver<Option<Vec<u8>>>, pending: &mut Option<P
             .map(|pending| pending.since)
             .unwrap_or_else(Instant::now);
         *pending = Some(PendingResize { bytes, since });
+    }
+}
+
+/// Take a size that arrived while the loop was busy, if there is one.
+///
+/// The resize arm of a stream's loop is polled only when the reader had
+/// nothing, so a program that outruns a slow client would otherwise hold a
+/// size back until its output paused. The chunk path calls this before it
+/// flushes, which is where such a size is taken.
+fn take_changed_resize(
+    rx: &mut watch::Receiver<Option<Vec<u8>>>,
+    pending: &mut Option<PendingResize>,
+) {
+    if rx.has_changed().unwrap_or(false) {
+        take_resize(rx, pending);
     }
 }
 
@@ -2907,6 +2921,35 @@ mod tests {
         );
     }
 
+    /// The remembered size has to outlive the last bound stream of the block.
+    ///
+    /// A stream that is opening already holds its stamp but takes its slot only
+    /// after the data connection is up, so between those two moments nothing
+    /// counts it as a watcher of the block. If a resize lands then and the last
+    /// bound stream closes, a prune would delete exactly the size the opening
+    /// stream still has to draw, and it would keep its stale size.
+    #[test]
+    fn a_size_outlives_the_last_stream_of_the_block_closing() {
+        let inner = test_inner();
+        let closing = inner.next_connection();
+        let (tx, _rx) = watch::channel::<Option<Vec<u8>>>(None);
+        inner.bind_resize(closing, "block:one", 7, tx);
+
+        // An opening stream reads its stamp, then a resize lands and reaches
+        // the bound stream.
+        let stamp = inner.size_stamp();
+        assert_eq!(inner.announce_resize("block:one", 111, 41), 1);
+
+        // The last bound stream of the block closes before the opening one has
+        // taken its slot.
+        inner.release_resize(closing);
+        assert_eq!(
+            inner.size_since("block:one", stamp),
+            Some((111, 41)),
+            "the opening stream must still learn the size that landed while it opened"
+        );
+    }
+
     /// A sink that keeps the frames the bridge writes, so a test can read them.
     struct Collect {
         frames: Vec<Vec<u8>>,
@@ -3028,8 +3071,10 @@ mod tests {
         });
 
         // The last chunk arrived a moment ago, so the stream is not quiet: even
-        // the timer may not abort, and a chunk flush may not abort at all.
-        let just_now = Instant::now();
+        // the timer may not abort, and a chunk flush may not abort at all. The
+        // "last chunk" is in the future, so the quiet time is zero whatever the
+        // wall clock does between the two calls.
+        let just_now = Instant::now() + crate::stream::HOLD_LIMIT * 10;
         assert!(
             flush_resizes(&mut sink, &mut vt, &mut pending, just_now, true).await,
             "the flush reports that the client is still there"
@@ -3058,6 +3103,54 @@ mod tests {
         assert!(flush_resizes(&mut sink, &mut vt, &mut pending, Instant::now(), false).await);
         assert_eq!(sink.texts(), vec![String::from_utf8_lossy(&apc)]);
         assert!(pending.is_none());
+    }
+
+    /// A reader that is always ready must not hold a resize back.
+    ///
+    /// The loop polls its reader before the resize arm, so with a program that
+    /// writes faster than a slow client drains the resize arm would never run.
+    /// The chunk path takes a changed size instead, which is what this models:
+    /// the reader never goes quiet, and the size still reaches the client.
+    #[tokio::test]
+    async fn an_always_ready_reader_does_not_starve_a_resize() {
+        let apc = resize_apc(7, 111, 41);
+        // Sending once marks the receiver changed before the loop looks.
+        let (tx, mut rx) = watch::channel::<Option<Vec<u8>>>(None);
+        let mut sink = Collect::new();
+        let mut vt = SequenceState::new();
+        let mut pending: Option<PendingResize> = None;
+        tx.send_replace(Some(apc.clone()));
+
+        // One pass of the chunk path: take what changed, then flush before the
+        // chunk. The reader would be ready again for the next pass.
+        take_changed_resize(&mut rx, &mut pending);
+        assert!(
+            pending.is_some(),
+            "the size was taken without the resize arm"
+        );
+        assert!(flush_resizes(&mut sink, &mut vt, &mut pending, Instant::now(), false).await);
+        assert_eq!(sink.texts(), vec![String::from_utf8_lossy(&apc)]);
+        assert!(pending.is_none());
+
+        // A second pass with nothing new sends nothing, so a busy stream does
+        // not repeat the size.
+        take_changed_resize(&mut rx, &mut pending);
+        assert!(pending.is_none());
+        assert!(flush_resizes(&mut sink, &mut vt, &mut pending, Instant::now(), false).await);
+        assert_eq!(sink.frames.len(), 1, "the size goes out once");
+
+        // A later size is taken the same way while the reader stays ready.
+        let newer = resize_apc(7, 130, 47);
+        tx.send_replace(Some(newer.clone()));
+        take_changed_resize(&mut rx, &mut pending);
+        assert!(flush_resizes(&mut sink, &mut vt, &mut pending, Instant::now(), false).await);
+        assert_eq!(
+            sink.texts(),
+            vec![
+                String::from_utf8_lossy(&apc),
+                String::from_utf8_lossy(&newer)
+            ]
+        );
     }
 
     /// The size a client asks for is parsed strictly: a missing, zero or
