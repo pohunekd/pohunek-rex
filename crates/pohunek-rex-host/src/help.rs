@@ -133,6 +133,38 @@ fn methods() -> Vec<Value> {
             }),
         ),
         method(
+            "client.key",
+            "Type a key into a block, on the path where key bindings get the first chance at it. This bridge runs no scripts and has no configuration file, so nothing can be bound to a key: every key goes on to the block, encoded exactly as a `key` block event would be, and the answer reports `handled` false because no function took it. A key still part of a composition (a dead key or an input method preedit) writes nothing. `prefix` names the keys of a sequence that ends with this one; with nothing bound to a sequence only the last key reaches the block. The bytes go into the session through this client's own data stream, so a client without one is refused with `conflict`.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "block_id": {
+                        "type": "string",
+                        "description": "The block to type into. Defaults to the block of the window this client made active."
+                    },
+                    "key": { "type": "object" },
+                    "prefix": {
+                        "type": ["null", "array"],
+                        "items": { "type": "string" }
+                    }
+                },
+                "required": ["session_id", "key"],
+                "additionalProperties": false
+            }),
+            json!({
+                "type": "object",
+                "properties": {
+                    "handled": {
+                        "type": "boolean",
+                        "description": "True if a key binding took the key. This bridge has none, so it is always false and the block receives the key."
+                    }
+                },
+                "required": ["handled"],
+                "additionalProperties": false
+            }),
+        ),
+        method(
             "client.keymap",
             "Report the actions and key bindings this server offers. The bridge offers none.",
             json!({ "type": "object" }),
