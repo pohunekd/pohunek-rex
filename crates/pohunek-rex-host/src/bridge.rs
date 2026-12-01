@@ -1879,99 +1879,139 @@ async fn data_connection(
             }
         }
         Source::Pohunek {
-            stream: mut pohunek,
+            stream: pohunek,
             _control,
         } => {
-            let (input_tx, mut input_rx) = mpsc::channel::<Vec<u8>>(64);
-            inner.bind_input(&ticket.owner, connection, &ticket.block_id, input_tx);
-            let mut buffer = vec![0u8; 32 * 1024];
-            // When this stream last gave bytes. The hold bound is the time the
-            // stream has been *quiet*, not the time the size has been due: a
-            // program that is still writing a long OSC 52 or sixel payload is
-            // not stalled, and cutting its sequence would draw the rest of it
-            // on the grid as text.
-            let mut last_chunk = Instant::now();
-            loop {
-                // A ready reader always wins over the hold timer, so the
-                // abort cannot happen while bytes are arriving; the arms that
-                // carry what the client and the announcer have to say are
-                // polled before it, so a program that outruns a slow client
-                // cannot starve them either.
-                tokio::select! {
-                    biased;
-                    input = input_rx.recv() => {
-                        let Some(bytes) = input else { break };
-                        let count = bytes.len();
-                        if pohunek.write_all(&bytes).await.is_err() {
+            pump_pohunek(
+                &inner,
+                &ticket.block_id,
+                &ticket.owner,
+                connection,
+                pohunek,
+                stream,
+                sink,
+                resize_rx,
+                vt,
+                pending,
+            )
+            .await;
+        }
+    }
+    inner.release_resize(connection);
+}
+
+/// The loop that serves one Pohunek data connection.
+///
+/// Generic over its three sides, so a test can drive it with a duplex reader, a
+/// client stream and a sink of its own. The biased order is the point of the
+/// function: the client and resize arms are polled before the reader, so a
+/// program that outruns a slow client cannot starve them, and only the hold
+/// timer comes after the reader, so a sequence that is still arriving is never
+/// cut.
+#[allow(clippy::too_many_arguments)]
+async fn pump_pohunek<R, C, S>(
+    inner: &Arc<Inner>,
+    block_id: &str,
+    owner: &str,
+    connection: u64,
+    mut pohunek: R,
+    mut client: C,
+    mut sink: S,
+    mut resize_rx: watch::Receiver<Option<Vec<u8>>>,
+    mut vt: SequenceState,
+    mut pending: Option<PendingResize>,
+) where
+    R: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    C: futures_util::Stream<Item = tokio_tungstenite::tungstenite::Result<Message>> + Unpin,
+    S: SinkExt<Message> + Unpin,
+    <S as futures_util::Sink<Message>>::Error: std::fmt::Display,
+{
+    let (input_tx, mut input_rx) = mpsc::channel::<Vec<u8>>(64);
+    inner.bind_input(owner, connection, block_id, input_tx);
+    let mut buffer = vec![0u8; 32 * 1024];
+    // When this stream last gave bytes. The hold bound is the time the
+    // stream has been *quiet*, not the time the size has been due: a
+    // program that is still writing a long OSC 52 or sixel payload is
+    // not stalled, and cutting its sequence would draw the rest of it
+    // on the grid as text.
+    let mut last_chunk = Instant::now();
+    loop {
+        // A ready reader always wins over the hold timer, so the
+        // abort cannot happen while bytes are arriving; the arms that
+        // carry what the client and the announcer have to say are
+        // polled before it, so a program that outruns a slow client
+        // cannot starve them either.
+        tokio::select! {
+            biased;
+            input = input_rx.recv() => {
+                let Some(bytes) = input else { break };
+                let count = bytes.len();
+                if pohunek.write_all(&bytes).await.is_err() {
+                    break;
+                }
+                tracing::info!(event = "data.input", block_id = %block_id, bytes = count, "typed");
+            }
+            message = client.next() => {
+                match message {
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                    Some(Ok(Message::Ping(payload))) => { let _ = sink.send(Message::Pong(payload)).await; }
+                    Some(Ok(_)) => {}
+                }
+            }
+            received = resize_rx.changed() => {
+                if received.is_err() { break }
+                take_resize(&mut resize_rx, &mut pending);
+                if !flush_resizes(&mut sink, &mut vt, &mut pending, last_chunk, false).await {
+                    break;
+                }
+            }
+            read = pohunek.read(&mut buffer) => {
+                match read {
+                    Ok(0) => {
+                        tracing::info!(event = "data.stream_end", block_id = %block_id, "daemon closed");
+                        break;
+                    }
+                    Ok(count) => {
+                        last_chunk = Instant::now();
+                        // The resize arm is polled before the reader, but it
+                        // cannot run while this arm is sending a chunk to a
+                        // slow client, so a size that landed in that window is
+                        // taken here; without it the size would wait until the
+                        // client caught up with the output.
+                        take_changed_resize(&mut resize_rx, &mut pending);
+                        // A message that was due before this chunk goes
+                        // first, then the chunk, and then whatever the
+                        // chunk itself made due: a chunk that ends a
+                        // sequence is the moment a held resize can go.
+                        if !flush_resizes(&mut sink, &mut vt, &mut pending, last_chunk, false).await {
                             break;
                         }
-                        tracing::info!(event = "data.input", block_id = %ticket.block_id, bytes = count, "typed");
-                    }
-                    message = stream.next() => {
-                        match message {
-                            Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
-                            Some(Ok(Message::Ping(payload))) => { let _ = sink.send(Message::Pong(payload)).await; }
-                            Some(Ok(_)) => {}
+                        let chunk = &buffer[..count];
+                        if sink.send(Message::Binary(chunk.to_vec().into())).await.is_err() {
+                            break;
                         }
-                    }
-                    received = resize_rx.changed() => {
-                        if received.is_err() { break }
-                        take_resize(&mut resize_rx, &mut pending);
+                        vt.feed(chunk);
                         if !flush_resizes(&mut sink, &mut vt, &mut pending, last_chunk, false).await {
                             break;
                         }
                     }
-                    read = pohunek.read(&mut buffer) => {
-                        match read {
-                            Ok(0) => {
-                                tracing::info!(event = "data.stream_end", block_id = %ticket.block_id, "daemon closed");
-                                break;
-                            }
-                            Ok(count) => {
-                                last_chunk = Instant::now();
-                                // The resize arm below is polled only when the
-                                // reader has nothing, so a size that arrived
-                                // while this loop was busy sending is taken
-                                // here; otherwise a program that outruns a slow
-                                // client would hold the size back until it
-                                // paused.
-                                take_changed_resize(&mut resize_rx, &mut pending);
-                                // A message that was due before this chunk goes
-                                // first, then the chunk, and then whatever the
-                                // chunk itself made due: a chunk that ends a
-                                // sequence is the moment a held resize can go.
-                                if !flush_resizes(&mut sink, &mut vt, &mut pending, last_chunk, false).await {
-                                    break;
-                                }
-                                let chunk = &buffer[..count];
-                                if sink.send(Message::Binary(chunk.to_vec().into())).await.is_err() {
-                                    break;
-                                }
-                                vt.feed(chunk);
-                                if !flush_resizes(&mut sink, &mut vt, &mut pending, last_chunk, false).await {
-                                    break;
-                                }
-                            }
-                            Err(error) => {
-                                tracing::info!(event = "data.stream_error", block_id = %ticket.block_id, error = %error);
-                                break;
-                            }
-                        }
-                    }
-                    _ = hold_deadline(&pending, last_chunk) => {
-                        // The stream stayed inside a sequence and stopped
-                        // writing: cancel it and announce the size, so the grid
-                        // does not stay stale until the program speaks again.
-                        if !flush_resizes(&mut sink, &mut vt, &mut pending, last_chunk, true).await {
-                            break;
-                        }
+                    Err(error) => {
+                        tracing::info!(event = "data.stream_error", block_id = %block_id, error = %error);
+                        break;
                     }
                 }
             }
-            inner.release_input(&ticket.owner, &ticket.block_id, connection);
+            _ = hold_deadline(&pending, last_chunk) => {
+                // The stream stayed inside a sequence and stopped
+                // writing: cancel it and announce the size, so the grid
+                // does not stay stale until the program speaks again.
+                if !flush_resizes(&mut sink, &mut vt, &mut pending, last_chunk, true).await {
+                    break;
+                }
+            }
         }
     }
-    inner.release_resize(connection);
+    inner.release_input(owner, block_id, connection);
 }
 
 /// One size a stream still has to draw, and since when it has been due.
@@ -2574,6 +2614,9 @@ mod tests {
     use crate::backend::Window;
 
     use futures_util::Sink;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::AsyncWrite;
 
     fn scratch() -> PathBuf {
         let path = std::env::temp_dir().join(format!(
@@ -3151,6 +3194,252 @@ mod tests {
                 String::from_utf8_lossy(&newer)
             ]
         );
+    }
+
+    /// One frame the loop wrote: its kind byte and its payload.
+    type Frame = (u8, Vec<u8>);
+
+    /// The kind byte of a frame that carries terminal bytes.
+    const DATA_FRAME: u8 = 1;
+    /// The kind byte of a Pong, so a test can tell it from a same-size payload.
+    const PONG_FRAME: u8 = 2;
+
+    /// The client sink of the loop test: every frame goes into a pipe with its
+    /// kind and length in front. The pipe holds only a few bytes, so a send
+    /// parks until the test takes bytes out of it, which is what a slow client
+    /// does to the loop.
+    struct PipeSink {
+        pipe: tokio::io::DuplexStream,
+        buffer: Vec<u8>,
+        offset: usize,
+    }
+
+    impl PipeSink {
+        fn new(pipe: tokio::io::DuplexStream) -> Self {
+            Self {
+                pipe,
+                buffer: Vec::new(),
+                offset: 0,
+            }
+        }
+    }
+
+    impl futures_util::Sink<Message> for PipeSink {
+        type Error = std::io::Error;
+
+        fn poll_ready(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn start_send(mut self: Pin<&mut Self>, item: Message) -> Result<(), Self::Error> {
+            let (kind, payload) = match item {
+                Message::Pong(payload) => (PONG_FRAME, payload.to_vec()),
+                Message::Binary(bytes) => (DATA_FRAME, bytes.to_vec()),
+                other => (DATA_FRAME, other.into_data().to_vec()),
+            };
+            self.buffer.push(kind);
+            self.buffer
+                .extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            self.buffer.extend_from_slice(&payload);
+            Ok(())
+        }
+
+        fn poll_flush(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            let this = self.as_mut().get_mut();
+            while this.offset < this.buffer.len() {
+                match Pin::new(&mut this.pipe).poll_write(cx, &this.buffer[this.offset..]) {
+                    Poll::Ready(Ok(0)) => {
+                        return Poll::Ready(Err(std::io::ErrorKind::WriteZero.into()))
+                    }
+                    Poll::Ready(Ok(count)) => this.offset += count,
+                    Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                    Poll::Pending => return Poll::Pending,
+                }
+            }
+            this.buffer.clear();
+            this.offset = 0;
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            let this = self.as_mut().get_mut();
+            Pin::new(&mut this.pipe).poll_shutdown(cx)
+        }
+    }
+
+    /// The client's frames as the loop takes them: a `futures` stream over the
+    /// test's channel. Tokio only implements `futures_util::Stream` for its
+    /// channels behind a feature this crate does not enable, and the loop only
+    /// needs `next`.
+    struct ClientFrames(mpsc::UnboundedReceiver<tokio_tungstenite::tungstenite::Result<Message>>);
+
+    impl futures_util::Stream for ClientFrames {
+        type Item = tokio_tungstenite::tungstenite::Result<Message>;
+
+        fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            self.0.poll_recv(cx)
+        }
+    }
+
+    /// Read one frame of the test's sink, kind byte first.
+    async fn read_frame(pipe: &mut tokio::io::DuplexStream) -> std::io::Result<Frame> {
+        let mut head = [0u8; 5];
+        pipe.read_exact(&mut head).await?;
+        let length = u32::from_le_bytes([head[1], head[2], head[3], head[4]]) as usize;
+        let mut payload = vec![0u8; length];
+        pipe.read_exact(&mut payload).await?;
+        Ok((head[0], payload))
+    }
+
+    /// Take the next frame the loop wrote, letting the sink write one more.
+    ///
+    /// The pull is what keeps the sink slow: the loop writes only when the test
+    /// has asked for a frame, so the pipe stays full and a send parks there.
+    async fn next_frame(
+        ask: &mpsc::UnboundedSender<()>,
+        frames: &mut mpsc::UnboundedReceiver<Frame>,
+    ) -> Option<Frame> {
+        ask.send(()).ok()?;
+        frames.recv().await
+    }
+
+    /// The real data loop, with a reader that is ready at every poll, a client
+    /// whose frames have to be handled and a sink that holds only a few bytes.
+    ///
+    /// This is the test for the arm order. The client stream and the resize arm
+    /// are polled before the reader, so the Ping and the Close are handled while
+    /// the output keeps coming. Revert the order to input, reader, resize,
+    /// client (the order before round 3) and the reader is ready at every poll,
+    /// so the client arm is never polled: the Ping is never answered and the
+    /// Close never ends the stream, and both assertions fail on their frame
+    /// budget. The resize alone would still arrive, because the chunk path takes
+    /// a changed size on its own, which is why the Ping and the Close are the
+    /// assertions that pin the order.
+    ///
+    /// Nothing here depends on the wall clock: the budgets are frame counts and
+    /// the only waits are on the pipe, the channel and the pump.
+    #[tokio::test]
+    async fn a_resize_a_ping_and_a_close_are_handled_while_the_reader_stays_ready() {
+        let inner = test_inner();
+        let block_id = "block:one";
+        let nonce = 7;
+
+        // The daemon's side: a duplex this small is already full, and a task
+        // keeps filling it, so the reader is ready at every poll.
+        let (daemon, mut feeder) = tokio::io::duplex(64);
+        feeder
+            .write_all(&[b'x'; 32])
+            .await
+            .expect("prime the duplex");
+        let feeding = tokio::spawn(async move {
+            let chunk = [b'x'; 64];
+            while feeder.write_all(&chunk).await.is_ok() {}
+        });
+
+        // The client: a Ping waits before the loop starts, and a Close is sent
+        // once the resize and the Pong have arrived.
+        let (client_tx, client) = mpsc::unbounded_channel();
+        client_tx
+            .send(Ok(Message::Ping(vec![1, 2, 3].into())))
+            .expect("queue the Ping");
+
+        // The client's sink, and the task that takes frames out of it when the
+        // test asks for one.
+        let (sink_pipe, mut drain) = tokio::io::duplex(64);
+        let (ask_tx, mut ask_rx) = mpsc::unbounded_channel::<()>();
+        let (frame_tx, mut frames) = mpsc::unbounded_channel::<Frame>();
+        let draining = tokio::spawn(async move {
+            while ask_rx.recv().await.is_some() {
+                let Ok(frame) = read_frame(&mut drain).await else {
+                    break;
+                };
+                if frame_tx.send(frame).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let (resize_tx, resize_rx) = watch::channel::<Option<Vec<u8>>>(None);
+        let apc = resize_apc(nonce, 111, 41);
+        resize_tx.send_replace(Some(apc.clone()));
+
+        let pumped = Arc::clone(&inner);
+        let mut pump = tokio::spawn(async move {
+            pump_pohunek(
+                &pumped,
+                block_id,
+                "client:test",
+                1,
+                daemon,
+                ClientFrames(client),
+                PipeSink::new(sink_pipe),
+                resize_rx,
+                SequenceState::new(),
+                None,
+            )
+            .await;
+        });
+
+        // The resize and the Ping are both waiting while the output flows.
+        let mut pong: Option<Vec<u8>> = None;
+        let mut resized = false;
+        for _ in 0..40 {
+            if pong.is_some() && resized {
+                break;
+            }
+            let Some((kind, payload)) = next_frame(&ask_tx, &mut frames).await else {
+                break;
+            };
+            match kind {
+                PONG_FRAME => pong = Some(payload),
+                DATA_FRAME if payload == apc => resized = true,
+                DATA_FRAME => {}
+                other => panic!("the loop wrote an unknown frame kind {other}"),
+            }
+        }
+        assert_eq!(
+            pong.as_deref(),
+            Some(&b"\x01\x02\x03"[..]),
+            "the Ping has to be answered while the output keeps flowing"
+        );
+        assert!(
+            resized,
+            "the resize has to go out while the output keeps flowing"
+        );
+
+        // The Close has to end the stream, still while the output flows.
+        client_tx
+            .send(Ok(Message::Close(None)))
+            .expect("queue the Close");
+        let mut closed = false;
+        for _ in 0..40 {
+            tokio::select! {
+                joined = &mut pump => {
+                    joined.expect("the pump task");
+                    closed = true;
+                    break;
+                }
+                frame = next_frame(&ask_tx, &mut frames) => {
+                    if frame.is_none() { break }
+                }
+            }
+        }
+        assert!(
+            closed,
+            "the Close has to end the stream while the output keeps flowing"
+        );
+
+        feeding.abort();
+        draining.abort();
     }
 
     /// The size a client asks for is parsed strictly: a missing, zero or
