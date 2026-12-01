@@ -15,7 +15,7 @@
 //! actually runs, and `systemctl show` is the only place that knows whether it
 //! is running.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Result};
 
@@ -57,30 +57,27 @@ pub async fn run(path: &Path) -> Result<()> {
         }
     };
 
-    let unit = service_fields();
+    let fields = service_fields();
     report("backend", check_backend(&config));
     report("socket", check_socket(&config.socket));
     report("snapshot", check_snapshot(&config.snapshot_file));
     report("pohunekd", check_pohunekd(&config).await);
     report("rex api", check_rex_api(&config));
     report("admission", check_admission(&config));
-    report(
-        "unit",
-        unit.as_ref()
-            .map_err(Clone::clone)
-            .and_then(|fields| check_unit(path, fields)),
-    );
+    report("unit", check_unit(path));
     report(
         "service",
-        unit.as_ref()
+        fields
+            .as_ref()
             .map_err(Clone::clone)
-            .and_then(|fields| check_service(fields)),
+            .and_then(|fields| check_service(path, fields)),
     );
     report(
         "fresh",
-        unit.as_ref()
+        fields
+            .as_ref()
             .map_err(Clone::clone)
-            .and_then(|fields| check_fresh(&config.socket, fields)),
+            .and_then(|_| check_fresh(path, &config.socket)),
     );
 
     if failed > 0 {
@@ -93,8 +90,22 @@ pub async fn run(path: &Path) -> Result<()> {
 
 /// What `systemctl --user show` says about the unit.
 ///
-/// `install` writes the unit next to the config and never writes into the
-/// systemd directory, so `systemctl` only knows it after the owner links it.
+/// The unit `install` writes for a config: same directory, fixed name.
+///
+/// `install` never writes into the systemd directory, so this file is the unit
+/// of the deployment and `systemctl` only knows it once the owner links it.
+fn unit_path(config_path: &Path) -> PathBuf {
+    config_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(UNIT_NAME)
+}
+
+/// What `systemctl --user show` says about the unit.
+///
+/// The answer is about the unit systemd resolves by name, which is not
+/// necessarily the unit of the config being checked: a lab prefix has its own
+/// unit file, the host service has another, and `check_service` compares them.
 fn service_fields() -> Result<Vec<(String, String)>, String> {
     let output = std::process::Command::new("systemctl")
         .args([
@@ -147,39 +158,60 @@ fn field<'a>(fields: &'a [(String, String)], name: &str) -> &'a str {
         .unwrap_or_default()
 }
 
-/// The unit systemd actually uses runs `serve` with the config being checked.
-fn check_unit(config_path: &Path, fields: &[(String, String)]) -> Check {
-    let fragment = field(fields, "FragmentPath");
-    if fragment.is_empty() {
-        return Err(format!(
-            "systemd has no fragment for {UNIT_NAME}: link the unit install wrote, then `systemctl --user daemon-reload`"
-        ));
-    }
-    let text = std::fs::read_to_string(fragment).map_err(|error| format!("{fragment}: {error}"))?;
-    let (binary, config) = parse_exec_start(&text)
-        .ok_or_else(|| format!("{fragment} has no `ExecStart` running `serve --config`"))?;
+/// The unit install wrote for this config runs `serve` with this config.
+fn check_unit(config_path: &Path) -> Check {
+    let unit = unit_path(config_path);
+    let text =
+        std::fs::read_to_string(&unit).map_err(|error| format!("{}: {error}", unit.display()))?;
+    let (binary, config) = parse_exec_start(&text).ok_or_else(|| {
+        format!(
+            "{} has no `ExecStart` running `serve --config`",
+            unit.display()
+        )
+    })?;
     let binary = Path::new(&binary);
     if !binary.is_file() {
         return Err(format!(
-            "{} names {fragment}'s binary, which is not a file",
+            "{} names {}, which is not a file",
+            unit.display(),
             binary.display()
         ));
     }
     let named = config.unwrap_or_default();
     if !same_path(&named, config_path) {
         return Err(format!(
-            "{fragment} runs the bridge with {named}, but this check is for {}",
+            "{} runs the bridge with {named}, but this check is for {}",
+            unit.display(),
             config_path.display()
         ));
     }
     Ok(format!(
-        "{fragment} runs {} with this config",
+        "{} runs {} with this config",
+        unit.display(),
         binary.display()
     ))
 }
 
 /// Whether the unit is running what the owner installed.
-fn check_service(fields: &[(String, String)]) -> Check {
+///
+/// The state comes from systemd, so it is about the unit systemd resolves: when
+/// that is not the unit install wrote for this config, the answer is not about
+/// this deployment at all.
+fn check_service(config_path: &Path, fields: &[(String, String)]) -> Check {
+    let fragment = field(fields, "FragmentPath");
+    let unit = unit_path(config_path);
+    if fragment.is_empty() {
+        return Err(format!(
+            "systemd has no unit named {UNIT_NAME}: run `systemctl --user link {}`, then `systemctl --user daemon-reload`",
+            unit.display()
+        ));
+    }
+    if !same_path(fragment, &unit) {
+        return Err(format!(
+            "systemd runs {fragment}, not {0}, the unit install wrote for this config",
+            unit.display()
+        ));
+    }
     let state = field(fields, "UnitFileState");
     let active = field(fields, "ActiveState");
     service_verdict(state, active, field(fields, "ExecMainStartTimestamp"))
@@ -222,11 +254,16 @@ fn enabled_like(state: &str) -> bool {
 /// upgrade mistake is to install the new binary and forget the restart. A
 /// missing socket is not this check's business, `socket` already said what to
 /// think of it.
-fn check_fresh(socket: &Path, fields: &[(String, String)]) -> Check {
-    let fragment = field(fields, "FragmentPath");
-    let text = std::fs::read_to_string(fragment).map_err(|error| format!("{fragment}: {error}"))?;
-    let (binary, _) = parse_exec_start(&text)
-        .ok_or_else(|| format!("{fragment} has no `ExecStart` running `serve --config`"))?;
+fn check_fresh(config_path: &Path, socket: &Path) -> Check {
+    let unit = unit_path(config_path);
+    let text =
+        std::fs::read_to_string(&unit).map_err(|error| format!("{}: {error}", unit.display()))?;
+    let (binary, _) = parse_exec_start(&text).ok_or_else(|| {
+        format!(
+            "{} has no `ExecStart` running `serve --config`",
+            unit.display()
+        )
+    })?;
     let binary_time = match std::fs::metadata(&binary).and_then(|meta| meta.modified()) {
         Ok(time) => time,
         Err(error) => return Err(format!("{binary}: {error}")),
@@ -583,7 +620,7 @@ mod tests {
         std::fs::write(&config, "").expect("config");
         let binary = dir.join("host");
         std::fs::write(&binary, "").expect("binary");
-        let unit = dir.join("unit.service");
+        let unit = dir.join("pohunek-rex-host.service");
         std::fs::write(
             &unit,
             format!(
@@ -594,15 +631,29 @@ mod tests {
         )
         .expect("unit");
         let fields = vec![("FragmentPath".to_owned(), unit.display().to_string())];
-        assert!(check_unit(&config, &fields).is_ok());
+        assert_eq!(
+            unit_path(&config),
+            unit,
+            "install writes it next to the config"
+        );
+        assert!(check_unit(&config).is_ok());
+        assert!(
+            check_service(&config, &fields).is_ok(),
+            "systemd runs this unit"
+        );
 
-        let other = dir.join("other.toml");
+        let other = dir.join("other").join("config.toml");
+        std::fs::create_dir_all(other.parent().expect("dir")).expect("other dir");
         std::fs::write(&other, "").expect("other config");
-        let mismatch = check_unit(&other, &fields).expect_err("another config");
-        assert!(mismatch.contains("this check is for"), "{mismatch}");
+        let mismatch = check_service(&other, &fields).expect_err("another deployment");
+        assert!(mismatch.contains("the unit install wrote"), "{mismatch}");
 
-        let empty = check_unit(&config, &[]).expect_err("systemd knows no unit");
+        let empty = check_service(&config, &[]).expect_err("systemd knows no unit");
         assert!(empty.contains("daemon-reload"), "{empty}");
+
+        std::fs::remove_file(&unit).expect("remove the unit");
+        let missing = check_unit(&config).expect_err("no unit next to the config");
+        assert!(missing.contains("pohunek-rex-host.service"), "{missing}");
     }
 
     #[test]
