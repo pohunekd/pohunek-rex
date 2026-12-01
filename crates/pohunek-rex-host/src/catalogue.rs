@@ -22,8 +22,9 @@
 //! write`, resize and attach go to the daemon, which is the authority on whether
 //! the session still exists. A snapshot that is a moment behind therefore cannot
 //! make something succeed that the daemon would refuse; it can only show a
-//! client a stale name or size for that moment, and any block the snapshot does
-//! not know is looked up at the daemon rather than refused.
+//! client a stale name or size for that moment. A block the snapshot does not
+//! know is refused and the refresher is woken, so the next request finds it: a
+//! read on the request lane is exactly what this module removes.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -37,17 +38,26 @@ use tokio::time::Instant;
 
 use crate::backend::{Entry, Model, RexError, RexResult};
 
+/// The code of a read that does not fit the limits.
+///
+/// It never reaches a client: a request that finds this on the cold path is told
+/// `internal`, and a bridge that meets it before it binds refuses to start with
+/// the message, because serving such a host means reading the whole list in the
+/// request lane for every request.
+pub const LIMITS_EXCEEDED: &str = "limits_exceeded";
+
 /// How much the catalogue may hold and how often it may be refreshed.
 #[derive(Debug, Clone)]
 pub struct Limits {
-    /// The most sessions one snapshot may hold. A host that reports more keeps
-    /// the previous snapshot and every lookup falls through to the daemon,
-    /// which is slower but never wrong.
+    /// The most sessions one snapshot may hold. A read that reports more is
+    /// refused as a whole: the previous snapshot stays, and a bridge that has
+    /// none refuses to start rather than answer from half a list.
     pub max_sessions: usize,
     /// The most blocks one snapshot may hold, with the same behaviour.
     pub max_blocks: usize,
-    /// How long after a refresh started the next one may start. Wakes that
-    /// arrive faster than this are answered by the refresh that already ran.
+    /// How long after a refresh started the next one may start. A wake that
+    /// arrives faster than this is not dropped: the refresher waits the rest of
+    /// the interval and reads then.
     pub min_interval: Duration,
     /// The longest the refresher sleeps when nothing wakes it, which is the age
     /// a snapshot can reach without an event.
@@ -66,7 +76,7 @@ impl Default for Limits {
 }
 
 /// Where one block of the snapshot lives, and how big its terminal is.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlockRef {
     /// The Pohunek session this block is, which is what a daemon call needs.
     pub pohunek_id: String,
@@ -111,7 +121,7 @@ impl Snapshot {
             || fetched.models.len() > limits.max_sessions
         {
             return Err(RexError::new(
-                "internal",
+                LIMITS_EXCEEDED,
                 format!(
                     "the session list does not fit the catalogue: {} sessions, {} models, at most {}",
                     fetched.sessions.len(),
@@ -122,7 +132,7 @@ impl Snapshot {
         }
         if fetched.blocks.len() > limits.max_blocks {
             return Err(RexError::new(
-                "internal",
+                LIMITS_EXCEEDED,
                 format!(
                     "the block list does not fit the catalogue: {} blocks, at most {}",
                     fetched.blocks.len(),
@@ -162,8 +172,9 @@ impl Snapshot {
     ///
     /// A block this snapshot lists under another session is refused here, which
     /// is the same answer the daemon would give; a block it does not list at all
-    /// is `None`, and the caller asks the daemon instead of refusing a block
-    /// that may have just been created.
+    /// is `None`, and the caller refuses it and wakes the refresher, because the
+    /// block may have been created a moment ago and no request may wait for the
+    /// read that would find it.
     pub fn block(&self, session_id: &str, block_id: &str) -> Option<&BlockRef> {
         self.blocks
             .get(block_id)
@@ -175,10 +186,31 @@ impl Snapshot {
         self.blocks.contains_key(block_id)
     }
 
+    /// Whether this snapshot holds the same tree as another one.
+    ///
+    /// The source is asked again on every refresh, so two reads that found the
+    /// same tree must not make every client redraw. The age is not part of it.
+    pub fn same_as(&self, other: &Snapshot) -> bool {
+        self.listed == other.listed
+            && self.sessions == other.sessions
+            && self.models == other.models
+            && self.blocks == other.blocks
+    }
+
     /// How many sessions the source listed for this snapshot.
     pub fn listed(&self) -> usize {
         self.listed
     }
+}
+
+/// The result of one refresh.
+#[derive(Debug, Clone)]
+pub struct Refreshed {
+    /// The snapshot the catalogue holds afterwards.
+    pub snapshot: Arc<Snapshot>,
+    /// Whether it differs from the one it replaced, which is the only reason to
+    /// tell the clients that the tree changed.
+    pub changed: bool,
 }
 
 /// The stored snapshot, and the rules of keeping it.
@@ -236,6 +268,23 @@ impl Catalogue {
         }
     }
 
+    /// How long a refresh must still wait before the interval allows it.
+    ///
+    /// The refresher sleeps this out instead of dropping the wake, so a session
+    /// event is followed by a read within one interval and never only at the
+    /// next tick.
+    pub fn until_next_allowed(&self) -> Duration {
+        let now = Instant::now();
+        let last_start = *self.last_start.lock().expect("catalogue");
+        match last_start {
+            Some(at) => {
+                let since = now.duration_since(at);
+                self.limits.min_interval.saturating_sub(since)
+            }
+            None => Duration::ZERO,
+        }
+    }
+
     /// Whether a refresh may start now, and remember that it did.
     fn may_start(&self, now: Instant) -> bool {
         let mut last_start = self.last_start.lock().expect("catalogue");
@@ -250,23 +299,26 @@ impl Catalogue {
 
     /// Read the list and store it, unless a refresh just ran.
     ///
-    /// This is what the refresher calls, and what a lookup of a block the
-    /// snapshot does not know calls with the same bounds: it never runs more
-    /// often than the interval, and a failure keeps the snapshot that is stored.
-    pub async fn refresh<F, Fut>(&self, fetch: F) -> RexResult<Arc<Snapshot>>
+    /// This is what the refresher calls, and what a bridge that has not read the
+    /// list yet calls once: it never runs more often than the interval, and a
+    /// failure keeps the snapshot that is stored.
+    pub async fn refresh<F, Fut>(&self, fetch: F) -> RexResult<Option<Refreshed>>
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = RexResult<Fetched>>,
     {
         let _gate = self.gate.lock().await;
-        if !self.may_start(Instant::now()) {
-            if let Some(snapshot) = self.current() {
-                return Ok(snapshot);
-            }
+        if !self.may_start(Instant::now()) && self.current().is_some() {
+            return Ok(None);
         }
+        let previous = self.current();
         let snapshot = Arc::new(Snapshot::build(fetch().await?, &self.limits)?);
+        let changed = previous
+            .as_ref()
+            .map(|previous| !snapshot.same_as(previous))
+            .unwrap_or(true);
         *self.current.write().expect("catalogue") = Some(snapshot.clone());
-        Ok(snapshot)
+        Ok(Some(Refreshed { snapshot, changed }))
     }
 
     /// The snapshot a request reads.
@@ -290,7 +342,15 @@ impl Catalogue {
         }
         // Nothing has ever been stored: the bridge has just started, and this
         // one read is shared by every request that arrives before it lands.
-        let snapshot = Arc::new(Snapshot::build(fetch().await?, &self.limits)?);
+        let snapshot = Arc::new(Snapshot::build(fetch().await?, &self.limits).map_err(
+            |error| match error.code {
+                // A bridge that starts anyway answers this until it is fixed:
+                // the client gets the code it knows, with the message that says
+                // what is wrong.
+                LIMITS_EXCEEDED => RexError::new("internal", error.message),
+                _ => error,
+            },
+        )?);
         *self.current.write().expect("catalogue") = Some(snapshot.clone());
         Ok(snapshot)
     }
@@ -417,7 +477,7 @@ mod tests {
         assert!(snapshot.knows_block("block:one"));
         assert!(
             !snapshot.knows_block("block:elsewhere"),
-            "a block the snapshot does not know asks the daemon"
+            "a block the snapshot does not know is refused and wakes the refresher"
         );
     }
 
@@ -440,21 +500,19 @@ mod tests {
         assert_eq!(snapshot.sessions()[0].id, "session:one");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_refresh_starts_no_more_often_than_the_interval() {
         let catalogue = Catalogue::new(Limits {
             min_interval: Duration::from_millis(120),
             ..Limits::default()
         });
         let reads = AtomicUsize::new(0);
+        let read = || async {
+            reads.fetch_add(1, Ordering::SeqCst);
+            Ok(fetched("session:one", "block:one"))
+        };
         for _ in 0..5 {
-            catalogue
-                .refresh(|| async {
-                    reads.fetch_add(1, Ordering::SeqCst);
-                    Ok(fetched("session:one", "block:one"))
-                })
-                .await
-                .expect("snapshot");
+            catalogue.refresh(read).await.expect("snapshot");
         }
         assert_eq!(
             reads.load(Ordering::SeqCst),
@@ -462,18 +520,50 @@ mod tests {
             "five wakes inside one interval are one read"
         );
 
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        catalogue
-            .refresh(|| async {
-                reads.fetch_add(1, Ordering::SeqCst);
-                Ok(fetched("session:one", "block:one"))
-            })
-            .await
-            .expect("snapshot");
+        tokio::time::advance(Duration::from_millis(150)).await;
+        catalogue.refresh(read).await.expect("snapshot");
         assert_eq!(
             reads.load(Ordering::SeqCst),
             2,
             "a wake after the interval reads again"
+        );
+    }
+
+    /// The refresher never drops a wake: it waits out the rest of the interval.
+    #[tokio::test(start_paused = true)]
+    async fn a_wake_inside_the_interval_is_deferred_not_dropped() {
+        let limits = Limits {
+            min_interval: Duration::from_millis(500),
+            ..Limits::default()
+        };
+        let catalogue = Catalogue::new(limits.clone());
+        assert_eq!(
+            catalogue.until_next_allowed(),
+            Duration::ZERO,
+            "the first read is never delayed"
+        );
+        catalogue
+            .refresh(|| async { Ok(fetched("session:one", "block:one")) })
+            .await
+            .expect("snapshot");
+        assert_eq!(
+            catalogue.until_next_allowed(),
+            limits.min_interval,
+            "a refresh that just ran holds the next one for the whole interval"
+        );
+
+        tokio::time::advance(Duration::from_millis(100)).await;
+        assert_eq!(
+            catalogue.until_next_allowed(),
+            Duration::from_millis(400),
+            "the wait is the rest of the interval, not the whole one"
+        );
+
+        tokio::time::advance(Duration::from_millis(400)).await;
+        assert_eq!(
+            catalogue.until_next_allowed(),
+            Duration::ZERO,
+            "the refresher reads as soon as the interval allows it"
         );
     }
 
@@ -517,6 +607,44 @@ mod tests {
         let fits = Snapshot::build(fetched("session:one", "block:one"), &limits)
             .expect("one session and one block fit");
         assert_eq!(fits.sessions().len(), 1);
+    }
+
+    /// A host the catalogue cannot hold stops the start with its own code, and a
+    /// request that finds it anyway is told `internal`, which the protocol has.
+    #[tokio::test]
+    async fn a_list_that_does_not_fit_stops_the_start_and_is_internal_to_a_client() {
+        let catalogue = Catalogue::new(Limits {
+            max_sessions: 1,
+            max_blocks: 1,
+            ..Limits::default()
+        });
+        let oversize = || async {
+            let mut fetched = fetched("session:one", "block:one");
+            fetched.sessions.push(Entry {
+                id: "session:two".to_string(),
+                label: "label".to_string(),
+            });
+            Ok(fetched)
+        };
+        let error = catalogue
+            .refresh(oversize)
+            .await
+            .map(|_| ())
+            .expect_err("a list over the limit is refused");
+        assert_eq!(
+            error.code, LIMITS_EXCEEDED,
+            "the start refusal says why it cannot serve this host"
+        );
+
+        let error = catalogue
+            .view(oversize)
+            .await
+            .map(|_| ())
+            .expect_err("a request that finds no snapshot is refused too");
+        assert_eq!(
+            error.code, "internal",
+            "a client only ever sees a code the protocol has"
+        );
     }
 
     #[tokio::test]

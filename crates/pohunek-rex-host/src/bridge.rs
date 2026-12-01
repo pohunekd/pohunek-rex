@@ -37,7 +37,10 @@ use tokio_tungstenite::WebSocketStream;
 
 use crate::admission::{self, Gate, Refusal, ScopeId};
 use crate::backend::pohunek::Pohunek;
-use crate::backend::{fake, Backend, Model, RexError, RexResult, Source, Window, TERMINAL_CREATOR};
+use crate::backend::{
+    fake, Backend, Entry, Model, RexError, RexResult, Source, Window, TERMINAL_CREATOR,
+};
+use crate::catalogue;
 use crate::ghostsnap::Snapshot;
 use crate::help;
 use crate::keys;
@@ -487,13 +490,27 @@ pub async fn run(options: Options) -> Result<()> {
 
     // The first read of the session list happens before the socket opens, so
     // the requests that arrive first find a snapshot and never wait for one.
-    if let Err(error) = inner.backend.refresh().await {
-        tracing::info!(
-            event = "catalogue.cold_read_failed",
-            code = error.code,
-            message = %error.message,
-            "the first read failed; the first request reads the list itself"
-        );
+    //
+    // A read that does not fit the catalogue ends the start: a bridge that
+    // served it would have to read the whole list on the request lane for every
+    // request and refuse every block it never stored, which is worse than a
+    // process that says why it will not run.
+    match inner.backend.refresh().await {
+        Ok(_) => {}
+        Err(error) if error.code == catalogue::LIMITS_EXCEEDED => {
+            return Err(anyhow::anyhow!(
+                "the session list cannot be kept: {}",
+                error.message
+            ));
+        }
+        Err(error) => {
+            tracing::info!(
+                event = "catalogue.cold_read_failed",
+                code = error.code,
+                message = %error.message,
+                "the first read failed; the first request reads the list itself"
+            );
+        }
     }
 
     let listener = bind(&options.listen)?;
@@ -2742,37 +2759,81 @@ fn load_snapshot(path: &Path) -> Result<Vec<u8>> {
     Ok(through_finish.to_vec())
 }
 
-/// Follow Pohunek events and tell the Rex clients when the tree changed (G3).
 /// Keep the catalogue fresh: one read soon after a wake, and one at least as
 /// often as its longest interval.
 ///
 /// This is the only place that reads the list on a running bridge, and it is a
 /// task of its own so that no request ever waits for it. The interval bound
-/// inside the catalogue turns a storm of wakes into one read.
+/// inside the catalogue turns a storm of wakes into one read, and a wake that
+/// arrives inside the interval waits out the rest of it instead of being lost,
+/// so a session event is followed by a read within one interval.
+///
+/// It is also what tells the Rex clients that the tree changed: it emits from
+/// the snapshot it has just stored, never from one taken before the event that
+/// asked for the read, and only when that snapshot differs from the previous
+/// one, so a read that found the same tree makes nobody redraw.
 async fn refresh_loop(inner: Arc<Inner>) {
+    let mut failing = false;
     loop {
         inner.backend.wait_for_refresh().await;
+        let wait = inner.backend.catalogue().until_next_allowed();
+        if !wait.is_zero() {
+            tokio::time::sleep(wait).await;
+        }
         match inner.backend.refresh().await {
-            Ok(()) => {
-                if let Some(snapshot) = inner.backend.catalogue().current() {
-                    tracing::debug!(
-                        event = "catalogue.refreshed",
-                        sessions = snapshot.sessions().len(),
-                        listed = snapshot.listed(),
-                        "session list read"
+            Ok(refreshed) => {
+                if failing {
+                    failing = false;
+                    tracing::warn!(
+                        event = "catalogue.refreshed_again",
+                        "the session list reads again"
                     );
                 }
+                let Some(refreshed) = refreshed else {
+                    continue;
+                };
+                tracing::debug!(
+                    event = "catalogue.refreshed",
+                    sessions = refreshed.snapshot.sessions().len(),
+                    listed = refreshed.snapshot.listed(),
+                    changed = refreshed.changed,
+                    "session list read"
+                );
+                if refreshed.changed {
+                    publish_session_view(&inner, refreshed.snapshot.sessions());
+                }
             }
-            Err(error) => tracing::info!(
-                event = "catalogue.refresh_failed",
-                code = error.code,
-                message = %error.message,
-                "kept the snapshot"
-            ),
+            Err(error) => {
+                // One warn per transition: a daemon that stays away must not
+                // fill the log with the same line. The snapshot stays as it is
+                // and every write still goes to the daemon, so an old snapshot
+                // can only show an old name or size for a while.
+                if failing {
+                    tracing::debug!(
+                        event = "catalogue.refresh_failed",
+                        code = error.code,
+                        message = %error.message,
+                        "still failing"
+                    );
+                } else {
+                    failing = true;
+                    tracing::warn!(
+                        event = "catalogue.refresh_failed",
+                        code = error.code,
+                        message = %error.message,
+                        "kept the snapshot"
+                    );
+                }
+                continue;
+            }
         }
     }
 }
 
+/// Follow Pohunek events and ask the catalogue to read the list again (G3).
+///
+/// The wake only asks; [`refresh_loop`] does the read and the emission, so the
+/// clients are told from the snapshot that includes the event.
 async fn events_loop(inner: Arc<Inner>) {
     loop {
         match subscribe_events(&inner).await {
@@ -2823,67 +2884,67 @@ async fn subscribe_events(inner: &Arc<Inner>) -> Result<()> {
         ) {
             continue;
         }
-        let revision = inner.next_revision();
-        // A session event is the reason a snapshot goes stale: read the list
-        // again in the background task, which the wake reaches at once and
-        // which coalesces a storm of events into one read.
+        // A session event is the reason a snapshot goes stale. The wake only
+        // asks for the read: the emission happens in the refresh loop, from the
+        // snapshot that includes this event. Emitting here would send the tree
+        // the client already had, with a fresh revision, and nothing would emit
+        // again once the new snapshot landed.
         inner.backend.catalogue().wake();
-        let sessions = match inner.backend.sessions().await {
-            Ok(sessions) => sessions,
-            Err(error) => {
-                tracing::info!(
-                    event = "events.sessions_failed",
-                    code = error.code,
-                    "skipped"
-                );
-                continue;
-            }
-        };
-        let payload = json!({
-            "type": "session_view_changed",
-            "payload": { "revision": revision },
-        });
-        let mut sent = 0;
-        let mut slow = 0;
-        let subscribers = {
-            let subscribers = inner.subscribers.lock().expect("subscribers");
-            subscribers.clone()
-        };
-        for entry in &sessions {
-            let event = json!({
-                "type": "session_event",
-                "payload": {
-                    "session_id": entry.id,
-                    "event": payload,
-                },
-            });
-            for subscriber in &subscribers {
-                // One client that stops reading must not stall the tree events
-                // of every other client.
-                match subscriber.try_send(event.clone()) {
-                    Ok(()) => sent += 1,
-                    Err(mpsc::error::TrySendError::Full(_)) => slow += 1,
-                    Err(mpsc::error::TrySendError::Closed(_)) => {}
-                }
-            }
-        }
-        if slow > 0 {
-            tracing::info!(event = "events.slow_subscriber", dropped = slow, "dropped");
-            inner
-                .subscribers
-                .lock()
-                .expect("subscribers")
-                .retain(|sender| !sender.is_closed());
-        }
-        tracing::info!(
-            event = "events.session_view_changed",
-            revision,
-            sessions = sessions.len(),
-            deliveries = sent,
-            "emitted"
-        );
     }
     Ok(())
+}
+
+/// Tell every subscribed client that the tree changed.
+///
+/// Called with the snapshot the refresh loop has just stored, so a client that
+/// reloads from it sees the sessions the event was about. One message per
+/// session of the snapshot, because that is the shape the protocol gives a
+/// session event.
+fn publish_session_view(inner: &Arc<Inner>, sessions: &[Entry]) {
+    let revision = inner.next_revision();
+    let payload = json!({
+        "type": "session_view_changed",
+        "payload": { "revision": revision },
+    });
+    let mut sent = 0;
+    let mut slow = 0;
+    let subscribers = {
+        let subscribers = inner.subscribers.lock().expect("subscribers");
+        subscribers.clone()
+    };
+    for entry in sessions {
+        let event = json!({
+            "type": "session_event",
+            "payload": {
+                "session_id": entry.id,
+                "event": payload,
+            },
+        });
+        for subscriber in &subscribers {
+            // One client that stops reading must not stall the tree events
+            // of every other client.
+            match subscriber.try_send(event.clone()) {
+                Ok(()) => sent += 1,
+                Err(mpsc::error::TrySendError::Full(_)) => slow += 1,
+                Err(mpsc::error::TrySendError::Closed(_)) => {}
+            }
+        }
+    }
+    if slow > 0 {
+        tracing::info!(event = "events.slow_subscriber", dropped = slow, "dropped");
+        inner
+            .subscribers
+            .lock()
+            .expect("subscribers")
+            .retain(|sender| !sender.is_closed());
+    }
+    tracing::info!(
+        event = "events.session_view_changed",
+        revision,
+        sessions = sessions.len(),
+        deliveries = sent,
+        "emitted"
+    );
 }
 
 fn random_bytes(length: usize) -> Vec<u8> {
@@ -4263,6 +4324,98 @@ mod tests {
         .await
         .expect("a block method does not wait for a read")
         .expect("the method is served");
+    }
+
+    /// A session that appears reaches the clients after one refresh, and the
+    /// event carries the session the client could not see before.
+    #[tokio::test(start_paused = true)]
+    async fn a_new_session_reaches_the_clients_after_one_refresh() {
+        let inner = test_inner();
+        // The bridge reads the list before it binds, as `run` does.
+        inner.backend.refresh().await.expect("the first read");
+        let (sender, mut receiver) = mpsc::channel(16);
+        inner.subscribers.lock().expect("subscribers").push(sender);
+        let refresher = tokio::spawn(refresh_loop(inner.clone()));
+
+        inner
+            .backend
+            .fake_source()
+            .expect("the fake source")
+            .add_session("session:two", "block:two");
+        inner.backend.catalogue().wake();
+
+        // One message per session of the new snapshot, in order: the session
+        // that was there, and the one the client could not see before.
+        let mut sessions = Vec::new();
+        let mut revisions = Vec::new();
+        for _ in 0..2 {
+            let event = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+                .await
+                .expect("the tree change reaches the client")
+                .expect("the channel is open");
+            assert_eq!(event["type"], "session_event");
+            assert_eq!(
+                event["payload"]["event"]["type"], "session_view_changed",
+                "a reload is what the client is asked for"
+            );
+            sessions.push(
+                event["payload"]["session_id"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string(),
+            );
+            revisions.push(event["payload"]["event"]["payload"]["revision"].clone());
+        }
+        assert_eq!(
+            sessions.last().map(String::as_str),
+            Some("session:two"),
+            "the client is told about the session it could not see"
+        );
+        assert_eq!(
+            revisions[0], revisions[1],
+            "both messages are one emission, with one revision"
+        );
+        assert!(
+            receiver.try_recv().is_err(),
+            "one message per session, no more"
+        );
+        refresher.abort();
+    }
+
+    /// A read that found the same tree tells nobody: the client redraws on the
+    /// events that mean something, not on every refresh tick.
+    #[tokio::test(start_paused = true)]
+    async fn a_refresh_that_finds_the_same_tree_tells_nobody() {
+        let inner = test_inner();
+        inner.backend.refresh().await.expect("the first read");
+        let (sender, mut receiver) = mpsc::channel(16);
+        inner.subscribers.lock().expect("subscribers").push(sender);
+        let refresher = tokio::spawn(refresh_loop(inner.clone()));
+        inner.backend.catalogue().wake();
+
+        // Let the refresher run until it has read at least once more: the
+        // paused clock advances to its sleep on its own.
+        let reads = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let calls = inner
+                    .backend
+                    .fake_source()
+                    .expect("the fake source")
+                    .calls("fetch");
+                if calls > 1 {
+                    return calls;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the refresher reads again");
+        assert!(reads > 1, "the reader ran");
+        assert!(
+            receiver.try_recv().is_err(),
+            "an unchanged tree is not a reason to redraw"
+        );
+        refresher.abort();
     }
 
     /// A key types the same bytes whether it comes on the binding path or as a

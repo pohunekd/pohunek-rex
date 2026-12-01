@@ -37,6 +37,9 @@ pub struct Fake {
     /// request lane still makes.
     #[cfg(test)]
     delay: Mutex<Option<std::time::Duration>>,
+    /// Sessions a test added after the first read.
+    #[cfg(test)]
+    added: Mutex<Vec<(Model, BlockRef)>>,
 }
 
 impl Fake {
@@ -53,6 +56,8 @@ impl Fake {
             calls: Mutex::new(HashMap::new()),
             #[cfg(test)]
             delay: Mutex::new(None),
+            #[cfg(test)]
+            added: Mutex::new(Vec::new()),
         }
     }
 
@@ -95,6 +100,30 @@ impl Fake {
         *self.delay.lock().expect("fake delay") = Some(delay);
     }
 
+    /// Add a session the next read reports, so a test can watch what the
+    /// bridge does when the tree grows.
+    #[cfg(test)]
+    pub fn add_session(&self, session_id: &str, block_id: &str) {
+        let model = Model {
+            id: session_id.to_string(),
+            label: session_id.to_string(),
+            active_window: format!("window:{session_id}"),
+            windows: vec![Window {
+                id: format!("window:{session_id}"),
+                label: "added".to_string(),
+                block_id: block_id.to_string(),
+                title: "added".to_string(),
+                layer_id: format!("layer:{session_id}"),
+            }],
+        };
+        let block = BlockRef {
+            pohunek_id: block_id.to_string(),
+            session_id: session_id.to_string(),
+            size: None,
+        };
+        self.added.lock().expect("fake added").push((model, block));
+    }
+
     /// Forget the calls counted so far.
     #[cfg(test)]
     pub fn clear_calls(&self) {
@@ -121,7 +150,7 @@ impl Fake {
             self.note("fetch");
             self.slow_down().await;
         }
-        Ok(Fetched {
+        let fetched = Fetched {
             sessions: self.sessions(),
             models: vec![self.model()],
             blocks: HashMap::from([(
@@ -133,7 +162,45 @@ impl Fake {
                 },
             )]),
             listed: 1,
-        })
+        };
+        Ok(self.with_added(fetched))
+    }
+
+    /// The same read with the sessions a test added, so a test can watch what
+    /// the bridge does when the tree grows.
+    fn with_added(&self, fetched: Fetched) -> Fetched {
+        #[cfg(test)]
+        {
+            let Fetched {
+                sessions,
+                models,
+                mut blocks,
+                listed,
+            } = fetched;
+            let mut sessions = sessions;
+            let mut models = models;
+            for (model, block) in self.added.lock().expect("fake added").iter() {
+                sessions.push(Entry {
+                    id: model.id.clone(),
+                    label: model.label.clone(),
+                });
+                models.push(model.clone());
+                blocks.insert(
+                    model.windows.first().expect("a window").block_id.clone(),
+                    block.clone(),
+                );
+            }
+            Fetched {
+                sessions,
+                models,
+                blocks,
+                listed,
+            }
+        }
+        #[cfg(not(test))]
+        {
+            fetched
+        }
     }
 
     /// The fake session, without checking the id: the catalogue already holds

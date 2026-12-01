@@ -18,7 +18,7 @@ use std::path::Path;
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncWrite};
 
-use crate::catalogue::{BlockRef, Catalogue, Fetched, Limits, Snapshot};
+use crate::catalogue::{BlockRef, Catalogue, Fetched, Limits, Refreshed, Snapshot};
 
 /// A byte stream of one data connection, boxed so the data task reads it the
 /// same way whether it is a local or a remote transport.
@@ -30,14 +30,14 @@ impl<T> Stream for T where T: AsyncRead + AsyncWrite + Unpin + Send {}
 pub const TERMINAL_CREATOR: &str = "com.superlogical.terminal";
 
 /// One Rex session as `session.list` reports it.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
     pub id: String,
     pub label: String,
 }
 
 /// One Rex window of a session: one Pohunek session, shown as one block.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Window {
     pub id: String,
     pub label: String,
@@ -47,7 +47,7 @@ pub struct Window {
 }
 
 /// One Rex session with its windows.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Model {
     pub id: String,
     pub label: String,
@@ -120,6 +120,10 @@ pub enum Source {
 }
 
 /// The session source behind the Rex host protocol.
+///
+/// A process holds exactly one of these, so the size difference between the two
+/// variants costs nothing worth an allocation.
+#[allow(clippy::large_enum_variant)]
 enum Kind {
     Fake(fake::Fake),
     Pohunek(pohunek::Pohunek),
@@ -183,8 +187,11 @@ impl Backend {
     }
 
     /// Refresh the catalogue, within its interval bound.
-    pub async fn refresh(&self) -> RexResult<()> {
-        self.catalogue.refresh(|| self.fetch()).await.map(|_| ())
+    ///
+    /// The refresher is the only caller on a running bridge; the bridge calls it
+    /// once before it binds, so the first request finds a snapshot.
+    pub async fn refresh(&self) -> RexResult<Option<Refreshed>> {
+        self.catalogue.refresh(|| self.fetch()).await
     }
 
     /// Wait for the next refresh request, or for the longest age allowed.

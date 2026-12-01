@@ -389,9 +389,16 @@ The bridge keeps the list instead. One read becomes a snapshot: the sessions a
 client sees, their windows, the block of each window, and the size of each
 terminal. A background task keeps it fresh, woken by the Pohunek session events
 the bridge already subscribes to and never reading more than once per half
-second, and at least once every two seconds. A request reads the snapshot and
-never runs a read of its own; the first read happens before the socket opens, so
-even the first request finds one.
+second, and at least once every two seconds. A wake that arrives sooner than that
+is not dropped: the task waits out the rest of the half second and reads then, so
+a session event is followed by a read within one interval. A request reads the
+snapshot and never runs a read of its own; the first read happens before the
+socket opens, so even the first request finds one.
+
+The clients are told from the snapshot that includes the event, never from one
+taken before it, and only when that snapshot differs from the one before. A
+refresh that found the same tree makes nobody redraw, and a client that reloads
+on a session event sees the session the event was about.
 
 A snapshot is a moment old, and the bridge never lets that widen what a client may
 do. A write, a resize, an attach and the bytes of a keystroke all go to the
@@ -406,12 +413,21 @@ reason: a snapshot a moment behind must not decide who may connect.
 The snapshot is bounded as well: at most 4096 sessions and 4096 blocks. A daemon
 that reports more is not stored at all, the previous snapshot stays, and every
 lookup of something the snapshot does not hold is refused rather than answered
-from half a list.
+from half a list. A bridge that cannot store its very first read refuses to
+start and says how many sessions the daemon reports, because serving such a host
+would mean reading the whole list in the request lane for every request, which is
+the thing this bridge does not do. A read that fails after that keeps the last
+snapshot and logs one warning per transition, not one per attempt; an old snapshot
+can only show an old name or size, because every write, resize and attach still
+goes to the daemon.
 
-What the catalogue takes off the request lane, measured on the host above: a
-keystroke went from 53 ms to the time of the write into its own data stream, a
-status poll from 117 ms (two list reads) to the answer the source already holds,
-and a `session.view` from 60 ms to a copy of the snapshot.
+What the catalogue takes off the request lane, measured before the change on
+the host above and expected after it, not measured after it: a keystroke was
+53 ms and is now the write into its own data stream, a status poll was 117 ms
+(two list reads) and is now the answer the source already holds, and a
+`session.view` was 60 ms and is now a copy of the snapshot. The bridge side of
+those numbers is the same in both cases: no daemon call is left in either path,
+which is what the tests pin.
 
 ## Rex host spike
 
