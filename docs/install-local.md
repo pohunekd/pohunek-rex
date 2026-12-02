@@ -55,10 +55,16 @@ passes. `main` carries the change, so take the binary, the module and the
 example from that checkout until the README pin moves:
 
 ```sh
-git switch --detach main
+git fetch origin
+git switch --detach origin/main
 cargo install --locked --path crates/pohunek-rex
 cp -r lua/pohunek-rex ~/.config/rex/
 ```
+
+`origin/main` is the remote-tracking branch this clone last fetched, so the
+`git fetch` is part of the step: a plain `git switch --detach main` follows the
+local `main`, which in a clone made before that change still points at the old
+commit.
 
 `--locked` uses the lock of the checkout you built; the README's `Cargo.lock`
 hash is the pinned checkout's, and `main`'s lock differs because the macOS
@@ -131,34 +137,44 @@ pass is the owner-assisted run: unverified on a Mac.
 
 ### If `pohunek_on_path` is not ok (unverified)
 
-`pohunek_on_path` is about two environments, and which one is missing
-`/opt/homebrew/bin` decides what to fix (unverified: nobody has recorded the
-PATH a Mac-app server sees or the PATH an attach tab sees; these are the checks
-that show it).
+`pohunek_on_path` reads the PATH of the process that runs the check. The
+`pohunek_doctor` action runs it inside the Rex server, and an attach pane is
+`pohunek attach <id>` with nothing in front of it: `init.lua:60-65` sets
+`shell = "none"`, and `ops.rs:17-23` is that command line. Both therefore see
+the environment the server was started with, not the one a shell builds.
 
-- An attach tab runs `pohunek attach` through your login shell, so that tab sees
-  the PATH your shell startup files set. Check it inside a Rex tab:
-  `command -v pohunek` should print `/opt/homebrew/bin/pohunek`. If it does, the
-  tab can start it and the doctor's complaint is about the other environment.
-- `doctor`, and the `pohunek_doctor` action, run in the environment the server
-  was started with. The app starts its server directly, so that environment is
-  the one the app was started with, not the one your shell startup files set,
-  and it is where a Homebrew PATH can be missing. The module's own calls pass
-  the absolute `pohunek` you configured, so a failing `pohunek_on_path` does not
-  stop the pickers; the bare-name call in an attach tab is what it warns about.
+A shell you open in a Rex tab is a different process: it reads your startup
+files and can find `pohunek` while the pane beside it cannot. So
+`command -v pohunek` typed into a tab does not answer this check; a Homebrew
+PATH in `~/.zprofile` and `eval "$(/opt/homebrew/bin/brew shellenv)"` do not
+reach an attach pane, and fixing them does not fix this (unverified: nobody has
+recorded the PATH of a Mac-app server or of an attach pane; the check below is
+what shows it).
 
-What to fix, once the check above says which one it is. None of this was run on
-a Mac, so it is a plan, not a recipe:
+Nothing else calls `pohunek` by bare name: the pickers and the actions pass the
+absolute `--pohunek-bin` you configured, so a failing check breaks attach tabs
+and nothing else.
 
-1. If the tab cannot find it, add Homebrew's shell setup to your shell startup
-   file (`eval "$(/opt/homebrew/bin/brew shellenv)"`, the line Homebrew's
-   installer writes into `~/.zprofile`), then open a new tab and check again.
-2. If you want the server's own environment to have it too, give the session the
-   app was started in a PATH that contains `/opt/homebrew/bin`: set it for the
-   GUI session, for example with `launchctl config user path
-   /opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin`, and sign in again. Check
-   your macOS version's `launchctl` man page first: the option is
-   version-dependent, and it changes the PATH of every program that session
-   starts.
-3. Re-run the `pohunek_doctor` action after either. `pohunek_on_path` is the
-   check that says whether it worked.
+What the check needs is `/opt/homebrew/bin` on the PATH of the process the Mac
+app starts. `launchctl(1)` documents one way to set that, and this document has
+not run it on a Mac:
+
+```sh
+sudo launchctl config user path /opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin
+```
+
+What the man page says about it: only the system and user domains can be
+configured, the value is the PATH of "all services within the target domain", a
+service that sets its own PATH keeps it, and **a reboot is required for the
+change to take effect**. Pass the whole PATH as above rather than appending to
+`$(launchctl getenv PATH)`: at the default state `launchctl getenv PATH` prints
+nothing, so the append produces a value that starts with an empty entry, which
+`execvp` reads as the current directory. An incorrect value is corrected by
+running the same command again with the right one, and each change costs a
+reboot.
+
+(unverified: whether the server a GUI app starts, which runs in the login domain
+rather than the user domain, picks a user-domain value up, and whether `sudo`
+writes that value for your user domain rather than root's. The check that
+answers both is `pohunek_doctor` after the reboot: `pohunek_on_path` is the line
+that says whether it worked.)

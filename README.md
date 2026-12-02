@@ -27,11 +27,13 @@ manual path, and the agent prompt follows the same commands.
 ## What this README was written against
 
 Every command that builds or installs a version is tied to these pins. Nothing
-here follows "latest".
+here follows "latest", with one recorded exception: the macOS local install
+builds from `origin/main` until the code pin below moves past the runtime-dir
+change, and the row says so.
 
 | Item | Pin | How a reader checks it |
 | --- | --- | --- |
-| This repository's code | commit `dcf6dd1b63c62b36e79ceaf6b73ed1e329fbfcca` (the merge of #26); the macOS local install builds from `main` until this pin moves, see [docs/install-local.md](docs/install-local.md) | `git switch --detach dcf6dd1b63c62b36e79ceaf6b73ed1e329fbfcca` |
+| This repository's code | commit `dcf6dd1b63c62b36e79ceaf6b73ed1e329fbfcca` (the merge of #26); the macOS local install builds from `origin/main` until this pin moves, see [docs/install-local.md](docs/install-local.md) | `git switch --detach dcf6dd1b63c62b36e79ceaf6b73ed1e329fbfcca` |
 | Dependency tree | the `Cargo.lock` of the pinned checkout, sha256 `e8bcde9e55c7a29df362f8935fbec3a726943fa09398c58cb182dbfa2e58c25a` | `sha256sum Cargo.lock`, and `--locked` on every cargo command; a `main` checkout has its own lock, because the macOS runtime-dir default adds `libc` on macOS |
 | Rust | `1.99.0` | `rust-toolchain.toml`; rustup selects it inside the checkout |
 | Pohunek CLI and daemon | `0.45.0` | `pohunek-client` and `pohunek-protocol` are pinned to tag `v0.45.0`, revision `b7e45fcb84dbb747912201af6ffe863a77b449a3`, in `Cargo.lock`; `doctor`'s `pohunekd` line prints the daemon version and protocol |
@@ -306,8 +308,10 @@ rex config reload
 
 On macOS, build the binary from `main` instead of the pin, because the pinned
 `pohunek-rex doctor` predates the macOS runtime-dir change and reports
-`xdg_runtime_dir` `ok:false` there. Switch with `git switch --detach main`, then
-run the same `cargo install --locked --path crates/pohunek-rex` and `cp -r
+`xdg_runtime_dir` `ok:false` there. Switch with `git fetch origin` and
+`git switch --detach origin/main` (a plain `main` follows this clone's local
+branch, which predates that change in an older clone), then run the same
+`cargo install --locked --path crates/pohunek-rex` and `cp -r
 lua/pohunek-rex ~/.config/rex/` as above. That checkout also carries
 `examples/init.macos.lua`, which points at the Homebrew `pohunek`
 (`/opt/homebrew/bin/pohunek` on Apple silicon), the `rex` CLI inside the Mac app,

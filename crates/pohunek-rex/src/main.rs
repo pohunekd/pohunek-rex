@@ -652,12 +652,12 @@ mod tests {
     fn the_default_runtime_dir_follows_the_platform() {
         #[cfg(target_os = "macos")]
         {
-            // SAFETY: `geteuid` takes no arguments and cannot fail.
-            let uid = unsafe { libc::geteuid() };
-            assert_eq!(
-                default_runtime_dir(),
-                Some(format!("/private/tmp/pohunek-{uid}"))
-            );
+            // The literal rule, not a second copy of the expression that builds
+            // it: the prefix the daemon uses, and a uid after it.
+            let dir = default_runtime_dir().expect("macOS has a fallback");
+            assert!(dir.starts_with("/private/tmp/pohunek-"), "fallback: {dir}");
+            let uid = &dir["/private/tmp/pohunek-".len()..];
+            assert!(uid.parse::<u32>().is_ok(), "uid suffix: {uid}");
         }
         #[cfg(not(target_os = "macos"))]
         {
