@@ -54,9 +54,13 @@ jobs:
           cmp "$scratch/one/$name.tar.gz" "$scratch/two/$name.tar.gz"
 
   # `pohunek-rex` runs on the Mac app's own Rex server. The host bridge crate
-  # is Linux-only, so this job scopes the commands to `-p pohunek-rex`.
+  # is Linux-only, so this job scopes the commands to `-p pohunek-rex`. The
+  # image is pinned to the one release.yml builds `aarch64-apple-darwin` on:
+  # `macos-latest` had drifted to macOS 26 arm64, a different image than the
+  # release uses, and GitHub did not assign that pool a runner for three
+  # consecutive runs (runner acquisition cancelled after 15 minutes each).
   verify-macos:
-    runs-on: macos-latest
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v5
 
