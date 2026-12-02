@@ -13,7 +13,7 @@ require("pohunek-rex").setup{
   -- The pager that shows a session diff, as program and arguments.
   pager = { "less", "-R" },
   -- The key that enters the one shot "pohunek" mode: then `s` opens the
-  -- sessions picker and `d` the doctor.
+  -- sessions picker and `h` the doctor.
   mode_key = "ctrl+p",
   -- Absolute path of the `rex` CLI, which relabels a tab after `new`.
   rex_bin = "/home/you/.local/bin/rex",
