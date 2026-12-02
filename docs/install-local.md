@@ -9,8 +9,8 @@ Pohunek sessions as a host when both run on one machine.
 The remote route, where Rex.app on a Mac reaches Pohunek on a Linux host through
 the bridge, is a different install, described in the README.
 
-The Linux steps below were run on Linux. Nothing in the macOS part has been run
-on a Mac yet (unverified: the owner-assisted acceptance run is what records it;
+The Linux steps below have been run. Nothing in the macOS part has been run on
+a Mac yet (unverified: the owner-assisted acceptance run is what records it;
 `verify-macos` in CI only builds, clippy-checks and unit-tests `pohunek-rex` on
 `macos-latest`). Every macOS claim that rests on that run says so.
 
@@ -141,11 +141,11 @@ that show it).
   `command -v pohunek` should print `/opt/homebrew/bin/pohunek`. If it does, the
   tab can start it and the doctor's complaint is about the other environment.
 - `doctor`, and the `pohunek_doctor` action, run in the environment the server
-  was started with. A server the Mac app starts does not read your shell startup
-  files, so this is the environment a Homebrew PATH can be missing from. The
-  module's own calls pass the absolute `pohunek` you configured, so a failing
-  `pohunek_on_path` does not stop the pickers; the bare-name call in an attach
-  tab is what it warns about.
+  was started with. The app starts its server directly, so that environment is
+  the one the app was started with, not the one your shell startup files set,
+  and it is where a Homebrew PATH can be missing. The module's own calls pass
+  the absolute `pohunek` you configured, so a failing `pohunek_on_path` does not
+  stop the pickers; the bare-name call in an attach tab is what it warns about.
 
 What to fix, once the check above says which one it is. None of this was run on
 a Mac, so it is a plan, not a recipe:
@@ -162,7 +162,3 @@ a Mac, so it is a plan, not a recipe:
    starts.
 3. Re-run the `pohunek_doctor` action after either. `pohunek_on_path` is the
    check that says whether it worked.
-
-The alternative, a second copy of `pohunek` in a directory that is already on
-that PATH, has the same effect on a bare-name lookup but moves the update
-problem to the copy; prefer the PATH.
