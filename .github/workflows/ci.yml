@@ -19,3 +19,22 @@ jobs:
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  # `pohunek-rex` runs on the Mac app's own Rex server. The host bridge crate
+  # is Linux-only, so this job scopes the commands to `-p pohunek-rex`.
+  verify-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install the pinned toolchain
+        run: rustup toolchain install 1.99.0 --profile minimal --component clippy --no-self-update
+
+      - name: Build
+        run: cargo build -p pohunek-rex --locked
+
+      - name: Clippy
+        run: cargo clippy -p pohunek-rex --all-targets --locked -- -D warnings
+
+      - name: Test
+        run: cargo test -p pohunek-rex --locked

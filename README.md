@@ -746,7 +746,8 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 ```
 
-CI runs the build and the clippy step on `ubuntu-latest`.
+CI runs the workspace build and clippy on `ubuntu-latest`, and the
+`pohunek-rex` build, clippy and tests on `macos-latest`.
 
 ## Licence and NOTICE
 
