@@ -34,8 +34,9 @@ name: Release
 # Each archive holds `pohunek-rex`, `pohunek-rex-host` (Linux only, the bridge
 # does not build on macOS), `lua/pohunek-rex/`, `examples/`, `LICENSE` and
 # `NOTICE`. Each asset gets a `.sha256` beside it. The archives are
-# deterministic: packaging/archive stamps them with the commit time and
-# normalizes owners and modes, so one commit yields one set of bytes.
+# deterministic per host type: packaging/archive stamps them with the commit
+# time and normalizes owners and modes, so one commit yields one set of bytes
+# on one tar flavor and zlib, not across Linux and macOS.
 on:
   push:
     tags:
@@ -55,11 +56,9 @@ env:
     x86_64-unknown-linux-gnu
     aarch64-unknown-linux-gnu
     aarch64-apple-darwin
-  POHUNEK_VERSION: "0.45.0"
-  POHUNEK_PROTOCOL: "5"
+  # Documented in README.md; `meta` refuses a release when the docs drift.
   REX_SERVER_VERSION: "0.1.0-preview.25"
   REX_API_REVISION: "24"
-  REX_APP_VERSION: "0.1.0-preview.37"
 
 jobs:
   meta:
@@ -70,10 +69,29 @@ jobs:
       contents: read
     outputs:
       version: ${{ steps.version.outputs.version }}
+      pohunek_version: ${{ steps.pohunek.outputs.version }}
+      pohunek_revision: ${{ steps.pohunek.outputs.revision }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
+          # The tag must be checked against main, so the whole history comes
+          # along; `fetch-depth: 0` also fetches the branch heads.
+          fetch-depth: 0
           persist-credentials: false
+
+      # A tag can be pushed at any commit, including the head of an unmerged
+      # PR. Only a commit that is already on main may become a release, so the
+      # decision to merge is the decision to allow the tag.
+      - name: Require the tag to point at a commit on main
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin "+refs/heads/main:refs/remotes/origin/main"
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main; then
+            echo "::error::tag $GITHUB_REF_NAME points at $GITHUB_SHA, which is not reachable from main"
+            exit 1
+          fi
 
       # The release version is the version of the two crates, and a tag run
       # requires the tag to be exactly v<that version>.
@@ -104,15 +122,42 @@ jobs:
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
-      # The release notes repeat the compatibility row; a README that moved on
-      # without this workflow would publish notes that contradict the docs.
-      - name: Check the compatibility pins are documented
+      # The notes name the Pohunek version and commit the bridge links. Both
+      # come from Cargo.lock, the same source the build uses, so the notes
+      # cannot name a pin the binary does not carry.
+      - name: Resolve the Pohunek pin
+        id: pohunek
         shell: bash
         run: |
           set -euo pipefail
-          for pin in "$POHUNEK_VERSION" "$REX_SERVER_VERSION" "revision \`$REX_API_REVISION\`"; do
+          pins="$(sed -n 's|^source = "git+https://github.com/zajca/pohunek?tag=\(v[0-9][0-9.]*\)#\([0-9a-f]\{40\}\)"$|\1 \2|p' Cargo.lock | LC_ALL=C sort -u)"
+          if [ "$(printf '%s\n' "$pins" | grep -c . || true)" != 1 ]; then
+            echo "::error::Cargo.lock must pin exactly one pohunek tag, found: '$pins'"
+            exit 1
+          fi
+          echo "version=${pins%% *}" >> "$GITHUB_OUTPUT"
+          echo "revision=${pins##* }" >> "$GITHUB_OUTPUT"
+
+      # The release notes repeat the compatibility row; a README that moved on
+      # without this workflow would publish notes that contradict the docs. The
+      # release tag in the README is checked too, because it is a literal the
+      # workflow cannot derive before the first release exists.
+      - name: Check the compatibility pins are documented
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          POHUNEK_VERSION: ${{ steps.pohunek.outputs.version }}
+          POHUNEK_REVISION: ${{ steps.pohunek.outputs.revision }}
+        run: |
+          set -euo pipefail
+          for pin in \
+            "$POHUNEK_VERSION" \
+            "$POHUNEK_REVISION" \
+            "$REX_SERVER_VERSION" \
+            "revision \`$REX_API_REVISION\`" \
+            "\`v$VERSION\`"; do
             if ! grep -RFq -- "$pin" README.md docs; then
-              echo "::error::the release notes pin '$pin' is not in README.md or docs; update them together"
+              echo "::error::the README and docs do not carry '$pin', which the release notes assert; update them together"
               exit 1
             fi
           done
@@ -154,7 +199,8 @@ jobs:
     # Native builds only: no cross toolchain and no emulation, so the binaries
     # link against the glibc of the image that built them. The Linux images are
     # 22.04 (glibc 2.35) rather than latest, so the archive runs on an older
-    # host; macos-15 is the arm64 image.
+    # host; a Linux archive therefore needs glibc 2.35 or newer. macos-15 is the
+    # arm64 image.
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     permissions:
@@ -300,6 +346,8 @@ jobs:
 
       - name: Check the assets and their checksums
         shell: bash
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/assets"
@@ -310,9 +358,22 @@ jobs:
           test "$archives" = "$checksums"
           sha256sum -c ./*.sha256
 
+          # A dry run is the only place that sees the matrix and the target
+          # list together before a tag exists, so a drifted RELEASE_TARGETS
+          # must fail here rather than in `publish`, after the tag is pushed.
+          want="$RUNNER_TEMP/targets-wanted.txt"
+          : > "$want"
+          for target in $RELEASE_TARGETS; do
+            printf '%s\n' "pohunek-rex-$VERSION-$target.tar.gz" >> "$want"
+          done
+          LC_ALL=C sort -o "$want" "$want"
+          find . -maxdepth 1 -type f -name '*.tar.gz' -printf '%f\n' | LC_ALL=C sort > "$RUNNER_TEMP/targets-present.txt"
+          diff -u "$want" "$RUNNER_TEMP/targets-present.txt"
+
       # Build provenance over the exact bytes that are published. The signer is
-      # this workflow, so `gh attestation verify --signer-workflow
-      # .github/workflows/release.yml` accepts only an asset built here.
+      # this workflow, so `gh attestation verify` with `--signer-workflow
+      # pohunekd/pohunek-rex/.github/workflows/release.yml` accepts only an
+      # asset built here.
       - name: Attest the release assets
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
@@ -337,6 +398,11 @@ jobs:
     needs: [meta, verify, build, attest]
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    # The owner's GO (plan decision D4). The job waits for this environment's
+    # protection rules, so the owner adds required reviewers in the repository
+    # settings; merging the tagged commit and approving this environment are
+    # two separate decisions. A tag that is not on main is refused in `meta`.
+    environment: release
     permissions:
       contents: write
       attestations: read
@@ -402,27 +468,51 @@ jobs:
 
       # The notes carry the full commit sha and the compatibility row, so a
       # downloaded archive can be matched to the code and the versions it was
-      # built for.
+      # built for. Only facts a doc or Cargo.lock records go in: the Pohunek
+      # pin comes from Cargo.lock and the Rex server version from the README.
+      # Nothing claims a protocol or an app version nobody measured.
       - name: Write the release notes
         shell: bash
+        env:
+          POHUNEK_VERSION: ${{ needs.meta.outputs.pohunek_version }}
+          POHUNEK_REVISION: ${{ needs.meta.outputs.pohunek_revision }}
         run: |
           set -euo pipefail
           cat > "$RUNNER_TEMP/notes.md" <<EOF
           Pohunek Rex $VERSION, built from commit \`$COMMIT\`.
 
-          | Rex repo commit/tag | Pohunek version and protocol | Rex server and API revision | Rex.app tested |
-          | --- | --- | --- | --- |
-          | [\`$TAG\`](https://github.com/$GH_REPO/releases/tag/$TAG) (\`$COMMIT\`) | \`v$POHUNEK_VERSION\`, protocol $POHUNEK_PROTOCOL | \`$REX_SERVER_VERSION\`, revision $REX_API_REVISION | \`$REX_APP_VERSION\` |
+          | Rex repo commit/tag | Pohunek version and commit | Rex server and API revision |
+          | --- | --- | --- |
+          | [\`$TAG\`](https://github.com/$GH_REPO/releases/tag/$TAG) (\`$COMMIT\`) | [\`$POHUNEK_VERSION\`](https://github.com/zajca/pohunek/releases/tag/$POHUNEK_VERSION) (\`$POHUNEK_REVISION\`) | \`$REX_SERVER_VERSION\`, revision $REX_API_REVISION |
 
-          Each archive ships with a \`.sha256\` file beside it. Verify a download:
+          The Linux archives are built on Ubuntu 22.04 and need glibc 2.35 or
+          newer. Each archive ships with a \`.sha256\` file beside it. Verify a
+          download:
 
           \`\`\`sh
           sha256sum -c pohunek-rex-$VERSION-x86_64-unknown-linux-gnu.tar.gz.sha256
-          gh attestation verify pohunek-rex-$VERSION-x86_64-unknown-linux-gnu.tar.gz --repo $GH_REPO
+          gh attestation verify pohunek-rex-$VERSION-x86_64-unknown-linux-gnu.tar.gz \\
+            --repo $GH_REPO \\
+            --signer-workflow $GH_REPO/.github/workflows/release.yml \\
+            --source-ref refs/tags/$TAG
           \`\`\`
 
           The archives hold \`pohunek-rex\`, \`pohunek-rex-host\` (Linux only),
           \`lua/pohunek-rex/\`, \`examples/\`, \`LICENSE\` and \`NOTICE\`.
+
+          ## Known limits
+
+          - [#25](https://github.com/$GH_REPO/issues/25): a refresh that changes
+            more than 64 sessions can drop events for a slow control client, so
+            that client keeps an old view until the next change.
+          - [#17](https://github.com/$GH_REPO/issues/17): low-severity follow-ups
+            from the #16 review: the install status probe has no timeout, the
+            systemd unit does not escape every quoted character, a doctor test
+            hard-codes revision 24, and install records a lab revision mismatch
+            instead of refusing it.
+          - [#14](https://github.com/$GH_REPO/issues/14): the phase-2 umbrella
+            for this bridge stays open; this release is the bridge it tracks.
+
           EOF
 
       - name: Create the draft release
@@ -432,6 +522,9 @@ jobs:
           set -euo pipefail
           gh release create "$TAG" --draft --verify-tag --title "$TAG" \
             --notes-file "$RUNNER_TEMP/notes.md"
+          id="$(gh api "repos/$GH_REPO/releases/tags/$TAG" --jq .id)"
+          test -n "$id"
+          echo "id=$id" >> "$GITHUB_OUTPUT"
 
       - name: Upload exactly the assets
         shell: bash
@@ -469,13 +562,19 @@ jobs:
           test -n "$have"
           test "$want" = "$have"
 
-      # Only a draft this run created and left unpublished is removed; a
-      # published release is never touched.
+      # Only the draft this run created and left unpublished is removed; a
+      # published release is never touched. `always()` also covers a cancelled
+      # job; a hard timeout can still leave a draft behind, and the next run
+      # refuses it by name before it uploads anything.
       - name: Remove an unpublished draft after a failure
-        if: ${{ failure() && steps.draft.outcome == 'success' }}
+        if: ${{ always() && steps.draft.outcome == 'success' }}
         shell: bash
+        env:
+          DRAFT_ID: ${{ steps.draft.outputs.id }}
         run: |
           set -euo pipefail
-          for id in $(gh api --paginate "repos/$GH_REPO/releases" --jq '.[] | select(.tag_name == env.TAG and .draft) | .id'); do
-            gh api --method DELETE "repos/$GH_REPO/releases/$id"
-          done
+          test -n "$DRAFT_ID"
+          draft="$(gh api "repos/$GH_REPO/releases/$DRAFT_ID" --jq .draft 2>/dev/null || true)"
+          if [ "$draft" = true ]; then
+            gh api --method DELETE "repos/$GH_REPO/releases/$DRAFT_ID"
+          fi

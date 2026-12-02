@@ -38,17 +38,34 @@ change, and the row says so.
 | Rust | `1.99.0` | `rust-toolchain.toml`; rustup selects it inside the checkout |
 | Pohunek CLI and daemon | `0.45.0` | `pohunek-client` and `pohunek-protocol` are pinned to tag `v0.45.0`, revision `b7e45fcb84dbb747912201af6ffe863a77b449a3`, in `Cargo.lock`; `doctor`'s `pohunekd` line prints the daemon version and protocol |
 | Rex CLI and server | `0.1.0-preview.25`, API revision `24` | `rex --version` should print `0.1.0-preview.25` (unverified: nobody has recorded that run; it is what would confirm the version) and a Linux host gets Rex from Superlogical; `install` records the revision the lab server reports without comparing it (`install.rs:131-136`); `doctor`'s `rex api` line is the verified check, and it fails unless the recorded revision is `24` (`doctor.rs:546`) |
-| The host bridge binary | release tag `v0.1.0`, with archives `pohunek-rex-0.1.0-<target>.tar.gz` for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` and `aarch64-apple-darwin`, each beside a `.sha256`; until that tag is published, build from the commit above | `.github/workflows/release.yml` builds and attests the archives; `gh release download v0.1.0 --repo pohunekd/pohunek-rex`, then `sha256sum -c <archive>.sha256` and `gh attestation verify <archive> --repo pohunekd/pohunek-rex` |
+| The host bridge binary | release tag `v0.1.0`: `pohunek-rex-0.1.0-x86_64-unknown-linux-gnu.tar.gz` and `pohunek-rex-0.1.0-aarch64-unknown-linux-gnu.tar.gz`, each beside a `.sha256`; the `pohunek-rex-0.1.0-aarch64-apple-darwin.tar.gz` archive carries only `pohunek-rex`, not the bridge; until that tag is published, build from the commit above | `.github/workflows/release.yml` builds and attests the archives; the commands below download, checksum and attest them |
 
 There is no crates.io release of the bridge: it is `publish = false`, so `cargo
 install` cannot take it from there. The release workflow builds it for both
 Linux architectures, and `pohunek-rex` for Apple Silicon, packs each binary with
 `lua/pohunek-rex/`, `examples/`, `LICENSE` and `NOTICE` into
 `pohunek-rex-<version>-<target>.tar.gz`, and publishes the archives with a
-`.sha256` beside each and a build provenance attestation. The first tag,
+`.sha256` beside each and a build provenance attestation. The Linux archives are
+built on Ubuntu 22.04 and need glibc 2.35 or newer. The first tag,
 `v0.1.0`, is pushed only after the owner's release GO (plan decision D4), so
 until then the binary you run is the one you built from the pinned commit; a
 dry run of the workflow builds and attests every archive without publishing.
+
+Verify a download on the Linux host. The attestation has to come from this
+repository's release workflow at the tag, not from a dry run on a branch, which
+is why both `--signer-workflow` and `--source-ref` are required:
+
+```sh
+gh release download v0.1.0 --repo pohunekd/pohunek-rex
+sha256sum -c pohunek-rex-0.1.0-x86_64-unknown-linux-gnu.tar.gz.sha256
+gh attestation verify pohunek-rex-0.1.0-x86_64-unknown-linux-gnu.tar.gz \
+  --repo pohunekd/pohunek-rex \
+  --signer-workflow pohunekd/pohunek-rex/.github/workflows/release.yml \
+  --source-ref refs/tags/v0.1.0
+```
+
+`shasum -a 256 -c` replaces `sha256sum -c` on a Mac.
+
 `doctor`'s `unit` check compares the unit's binary byte for byte with the build
 running `doctor`, and `fresh` compares the unit's binary with the process
 systemd reports, so a stale copy cannot pass. The GHOSTSNP snapshot is generated

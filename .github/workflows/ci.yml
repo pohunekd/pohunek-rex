@@ -27,8 +27,10 @@ jobs:
         run: cargo test --workspace --locked
 
       # The release workflow packs with this script; a synthetic tree proves it
-      # produces one set of bytes and a matching checksum on every run.
-      - name: Test the release packaging
+      # produces one set of bytes and a matching checksum on every run. The
+      # macOS job runs the same step so the BSD-tar branch is exercised too.
+      - &release-packaging-test
+        name: Test the release packaging
         shell: bash
         run: |
           set -euo pipefail
@@ -44,7 +46,11 @@ jobs:
           printf 'notice\n' > "$scratch/stage/$name/NOTICE"
           SOURCE_DATE_EPOCH=1700000000 sh packaging/archive "$scratch/stage" "$name" "$scratch/one"
           SOURCE_DATE_EPOCH=1700000000 sh packaging/archive "$scratch/stage" "$name" "$scratch/two"
-          ( cd "$scratch/one" && sha256sum -c "$name.tar.gz.sha256" )
+          if command -v sha256sum >/dev/null 2>&1; then
+            ( cd "$scratch/one" && sha256sum -c "$name.tar.gz.sha256" )
+          else
+            ( cd "$scratch/one" && shasum -a 256 -c "$name.tar.gz.sha256" )
+          fi
           cmp "$scratch/one/$name.tar.gz" "$scratch/two/$name.tar.gz"
 
   # `pohunek-rex` runs on the Mac app's own Rex server. The host bridge crate
@@ -65,3 +71,7 @@ jobs:
 
       - name: Test
         run: cargo test -p pohunek-rex --locked
+
+      # The BSD-tar and shasum branch of packaging/archive, which the Linux
+      # job cannot reach.
+      - *release-packaging-test
