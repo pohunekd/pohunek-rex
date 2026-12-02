@@ -12,13 +12,40 @@ jobs:
       - uses: actions/checkout@v5
 
       - name: Install the pinned toolchain
-        run: rustup toolchain install 1.99.0 --profile minimal --component clippy --no-self-update
+        run: rustup toolchain install 1.99.0 --profile minimal --component clippy --component rustfmt --no-self-update
+
+      - name: Check formatting
+        run: cargo fmt --all --check
 
       - name: Build
         run: cargo build --workspace --locked
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace --locked
+
+      # The release workflow packs with this script; a synthetic tree proves it
+      # produces one set of bytes and a matching checksum on every run.
+      - name: Test the release packaging
+        shell: bash
+        run: |
+          set -euo pipefail
+          scratch="$(mktemp -d)"
+          trap 'rm -rf "$scratch"' EXIT
+          name=pohunek-rex-0.0.0-test
+          mkdir -p "$scratch/stage/$name/lua/pohunek-rex" "$scratch/stage/$name/examples"
+          printf '#!/bin/sh\n' > "$scratch/stage/$name/pohunek-rex"
+          chmod 0755 "$scratch/stage/$name/pohunek-rex"
+          printf 'return {}\n' > "$scratch/stage/$name/lua/pohunek-rex/init.lua"
+          printf 'return {}\n' > "$scratch/stage/$name/examples/init.lua"
+          printf 'license\n' > "$scratch/stage/$name/LICENSE"
+          printf 'notice\n' > "$scratch/stage/$name/NOTICE"
+          SOURCE_DATE_EPOCH=1700000000 sh packaging/archive "$scratch/stage" "$name" "$scratch/one"
+          SOURCE_DATE_EPOCH=1700000000 sh packaging/archive "$scratch/stage" "$name" "$scratch/two"
+          ( cd "$scratch/one" && sha256sum -c "$name.tar.gz.sha256" )
+          cmp "$scratch/one/$name.tar.gz" "$scratch/two/$name.tar.gz"
 
   # `pohunek-rex` runs on the Mac app's own Rex server. The host bridge crate
   # is Linux-only, so this job scopes the commands to `-p pohunek-rex`.
