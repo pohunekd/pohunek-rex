@@ -35,7 +35,7 @@ here follows "latest".
 | Dependency tree | `Cargo.lock`, sha256 `e8bcde9e55c7a29df362f8935fbec3a726943fa09398c58cb182dbfa2e58c25a` | `sha256sum Cargo.lock`, and `--locked` on every cargo command |
 | Rust | `1.99.0` | `rust-toolchain.toml`; rustup selects it inside the checkout |
 | Pohunek CLI and daemon | `0.45.0` | `pohunek-client` and `pohunek-protocol` are pinned to tag `v0.45.0`, revision `b7e45fcb84dbb747912201af6ffe863a77b449a3`, in `Cargo.lock`; `doctor`'s `pohunekd` line prints the daemon version and protocol |
-| Rex CLI and server | `0.1.0-preview.25`, API revision `24` | `rex --version` prints `0.1.0-preview.25` (a Linux host gets Rex from Superlogical); `install` records the revision the lab server reports without comparing it (`install.rs:131-136`); `doctor`'s `rex api` line is the one that fails unless the recorded revision is `24` (`doctor.rs:546`) |
+| Rex CLI and server | `0.1.0-preview.25`, API revision `24` | `rex --version` should print `0.1.0-preview.25` (unverified: nobody has recorded that run; it is what would confirm the version) and a Linux host gets Rex from Superlogical; `install` records the revision the lab server reports without comparing it (`install.rs:131-136`); `doctor`'s `rex api` line is the verified check, and it fails unless the recorded revision is `24` (`doctor.rs:546`) |
 | The host bridge binary | not published; built from the commit above | `cargo build --locked --release -p pohunek-rex-host` |
 
 There is no release download and no image for the bridge. It is `publish = false`,
@@ -124,12 +124,13 @@ existing config is refused.
 Success looks like a block that starts with `Installed:` and names the config,
 snapshot, revision, log dir, socket and unit, then prints the `ssh://` line for
 the Mac. If it fails with `the lab Rex server exited` or `failed to run ... server
-run`, the `rex` CLI is not `0.1.0-preview.25` or is not on `PATH` (`install.rs:207`).
+run`, the `rex` CLI is not `0.1.0-preview.25` or is not on `PATH` (`install.rs:174`,
+`:207`).
 A wrong Rex version usually does not fail here: `install` records whatever
 `api_revision` the lab server reports (`install.rs:131-136`), and `doctor`'s `rex api`
 line is the check that fails when it is not `24` (`doctor.rs:546`).
 
-### Step 3: link and enable the unit (owner)
+### Step 3: link the unit (agent), then enable it (owner)
 
 ```sh
 systemctl --user link ~/.config/pohunek-rex-host/pohunek-rex-host.service
@@ -137,7 +138,7 @@ systemctl --user daemon-reload
 systemctl --user enable --now pohunek-rex-host.service
 ```
 
-`install` writes the unit but does not install it, and it never writes into the
+`install` writes the unit into its own config directory and never into the
 systemd unit directory (`install.rs:5-6`). The prompt in
 [docs/agent-install.md](docs/agent-install.md) has the agent run `link` and
 `daemon-reload` itself and stop before `enable --now`; this README and the prompt
@@ -506,8 +507,8 @@ service runs, so run `doctor` from the binary you just installed (`unit`
 compares bytes, so any copy of the same build will do). Close and reopen the
 Pohunek window in Rex.app afterwards: the app opens its own data stream per
 window, and the old stream belonged to the old binary. The bridge never writes
-into the systemd directory, so the unit stays where `install` wrote it and only
-the owner links and enables it.
+into the systemd unit directory, so the unit stays where `install` wrote it; the
+agent links it and the owner runs `enable`, as above.
 
 To move to a newer commit later, replace the `git switch` line with the new pin
 and update the table at the top of this file: the rest of the upgrade is the

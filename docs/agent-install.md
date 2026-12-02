@@ -21,7 +21,7 @@ Before you change anything, check every precondition and stop at the first one t
 
 1. The host is Linux and systemd is the init: uname -s prints Linux, and systemctl --user show-environment succeeds.
 2. XDG_RUNTIME_DIR is set to an absolute path: echo "${XDG_RUNTIME_DIR:-unset}" does not print unset.
-3. git, cargo, rustc, cc, rex and pohunek are on PATH: command -v git cargo rustc cc rex pohunek resolves each one. The rex CLI must be 0.1.0-preview.25, which a Linux host gets from Superlogical; check it with rex --version before running install. install does not compare the Rex version: it records whatever api_revision the lab server reports (install.rs:131-136), and doctor's rex api line is the check that fails when the recorded revision is not 24 (doctor.rs:546), so a wrong Rex usually installs cleanly and fails later in doctor.
+3. git, cargo, rustc, cc, rex and pohunek are on PATH: command -v git cargo rustc cc rex pohunek resolves each one. The rex CLI must be 0.1.0-preview.25, which a Linux host gets from Superlogical; `rex --version` should print that version, but nobody has recorded that run, so treat the version as unverified until you see it. install does not compare the Rex version: it records whatever api_revision the lab server reports (install.rs:131-136), and doctor's rex api line is the check that fails when the recorded revision is not 24 (doctor.rs:546), so a wrong Rex usually installs cleanly and fails later in doctor.
 4. The Pohunek daemon answers as this user: pohunek session list --json prints a JSON object with an ok value and no err.
 5. The owner has given you the remote IP address the Mac's ssh login comes from. There is no default and no way to discover it. If it is missing, stop and ask for it.
 6. You know the absolute path of the rex CLI. Pass it as --rex; do not rely on PATH inside the install.
@@ -57,8 +57,8 @@ If something fails:
 - admission says libsystemd.so.0 did not load: the host lacks libsystemd. Report it; do not edit the config to weaken the gate.
 - pohunekd fails: the daemon is not running or XDG_RUNTIME_DIR is wrong. Report the socket path it names.
 - rex api fails: the recorded revision is not 24, which means the rex CLI is not 0.1.0-preview.25. Report the revision it names.
-- unit fails: the unit names a different binary. Copy the binary again with the exact command doctor prints, `install -m 0755 <the build running doctor> ~/.local/bin/pohunek-rex-host` (doctor.rs:424-430). Do not re-run install: it refuses an existing config (install.rs:116-121), and the config exists by now. Do not edit the unit by hand.
-- service or fresh fails because the unit is not running yet: that is not a failure for you. Report it and leave it to the owner.
+- unit fails: the unit names a different binary than the one running doctor. Copy the binary again with the exact command doctor prints, `install -m 0755 <the build running doctor> <the path the unit names>` (doctor.rs:424-430). This branch only helps when doctor runs from a different build than the unit; run from the path the unit names, doctor returns early and this line never prints. Do not re-run install: it refuses an existing config (install.rs:116-121), and the config exists by now. Do not edit the unit by hand.
+- service or fresh fails because the unit is not running yet: that is not a failure for you. Report it and leave it to the owner. (Once the unit is linked they are `ok`, so after the link step a failing `service` line means the unit is missing, not merely stopped.)
 - For anything else, stop and report: the failing line, the last 20 lines of journalctl --user -u pohunek-rex-host.service -n 20, and the last 20 lines of ${XDG_STATE_HOME:-$HOME/.local/state}/pohunek-rex-host/logs/bridge.jsonl if it exists.
 
 When you are done, report:
