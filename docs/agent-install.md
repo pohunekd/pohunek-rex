@@ -58,7 +58,7 @@ If something fails:
 - pohunekd fails: the daemon is not running or XDG_RUNTIME_DIR is wrong. Report the socket path it names.
 - rex api fails: the recorded revision is not 24, which means the rex CLI is not 0.1.0-preview.25. Report the revision it names.
 - unit fails: the unit names a different binary than the one running doctor. Copy the binary again with the exact command doctor prints, `install -m 0755 <the build running doctor> <the path the unit names>` (doctor.rs:424-430). This branch fires on different bytes, not on a different path; run doctor from the binary the unit names and `same_build` returns early, so the branch never prints (doctor.rs:416-423). Do not re-run install: it refuses an existing config (install.rs:116-121), and the config exists by now. Do not edit the unit by hand.
-- service or fresh fails: a failing `service` line is a real failure now, so report its reason and do not run a `restart` it names. Before the unit is linked it fails for that reason alone, which is expected; `fresh` fails only on a running mismatch (doctor.rs:310-315, :349-351).
+- service or fresh fails: a failing `service` line is a real failure now, so report its reason and do not run a `restart` it names. Before the unit is linked it fails for that reason alone, which is expected; `fresh` fails on an active unit with no PID, on an unreadable unit or a missing `ExecStart`, and otherwise reports the running mismatch it finds (doctor.rs:333-351).
 - For anything else, stop and report: the failing line, the last 20 lines of journalctl --user -u pohunek-rex-host.service -n 20, and the last 20 lines of ${XDG_STATE_HOME:-$HOME/.local/state}/pohunek-rex-host/logs/bridge.jsonl if it exists.
 
 When you are done, report:

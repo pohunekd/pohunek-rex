@@ -130,7 +130,7 @@ A wrong Rex version usually does not fail here: `install` records whatever
 `api_revision` the lab server reports (`install.rs:131-136`), and `doctor`'s `rex api`
 line is the check that fails when it is not `24` (`doctor.rs:546`).
 
-### Step 3: link the unit (agent), then enable it (owner)
+### Step 3: link the unit, then enable it (by hand the owner runs all three; in the prompt the agent links and the owner enables)
 
 ```sh
 systemctl --user link ~/.config/pohunek-rex-host/pohunek-rex-host.service
@@ -462,7 +462,7 @@ deployment and a running one are not the same thing:
 - `service` asks systemd about the unit *name*. Until the unit is linked with
   `systemctl --user link` and `daemon-reload`, systemd knows no unit under that
   name and the check fails with those two commands; a unit that is linked but
-  not enabled is `ok` with the `enable --now` hint, because a unit the owner
+  not enabled is `ok` with the `enable --now` hint, because a unit that is
   linked and left disabled cannot be told apart from one meant to stay manual.
   When systemd resolves a different file than the one next to this config - a
   lab prefix against the host service - it fails and names both paths. When the
@@ -509,8 +509,9 @@ service runs, so run `doctor` from the binary you just installed (`unit`
 compares bytes, so any copy of the same build will do). Close and reopen the
 Pohunek window in Rex.app afterwards: the app opens its own data stream per
 window, and the old stream belonged to the old binary. The bridge never writes
-into the systemd unit directory, so the unit stays where `install` wrote it; the
-agent links it and the owner runs `enable`, as above.
+into the systemd unit directory, so the unit stays where `install` wrote it;
+linking and enabling it is the step above, where by hand the owner runs all
+three commands and in the prompt the agent links and the owner enables.
 
 To move to a newer commit later, replace the `git switch` line with the new pin
 and update the table at the top of this file: the rest of the upgrade is the
