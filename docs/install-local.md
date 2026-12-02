@@ -151,9 +151,14 @@ reach an attach pane, and fixing them does not fix this (unverified: nobody has
 recorded the PATH of a Mac-app server or of an attach pane; the check below is
 what shows it).
 
-Nothing else calls `pohunek` by bare name: the pickers and the actions pass the
-absolute `--pohunek-bin` you configured, so a failing check breaks attach tabs
-and nothing else.
+Two things call `pohunek` by bare name, not one. The pickers and the actions
+pass the absolute `--pohunek-bin` you configured, so they are unaffected - but
+`pohunek_new` creates the session through that absolute binary and then
+exec-utes `pohunek attach <id>` by bare name (`crates/pohunek-rex/src/exec_attach.rs:11`,
+called at `main.rs:354`) so that the pane's command line is exactly what a Rex
+resume rule matches. A failing check therefore breaks the new-session flow too,
+and it breaks it late: the session already exists by the time the exec fails, the
+pane has no `keep_open`, and the error is likely invisible in the pane.
 
 What the check needs is `/opt/homebrew/bin` on the PATH of the process the Mac
 app starts. `launchctl(1)` documents one way to set that, and this document has
@@ -167,11 +172,12 @@ What the man page says about it: only the system and user domains can be
 configured, the value is the PATH of "all services within the target domain", a
 service that sets its own PATH keeps it, and **a reboot is required for the
 change to take effect**. Pass the whole PATH as above rather than appending to
-`$(launchctl getenv PATH)`: at the default state `launchctl getenv PATH` prints
-nothing, so the append produces a value that starts with an empty entry, which
-`execvp` reads as the current directory. An incorrect value is corrected by
-running the same command again with the right one, and each change costs a
-reboot.
+`$(launchctl getenv PATH)` (unverified: nobody has recorded `launchctl getenv
+PATH` output on a Mac at the default state; the reasoning is that an empty value
+would make the append start with an empty entry, which `execvp` reads as the
+current directory). Running the same command again with a different value is
+believed to correct it, and each change costs a reboot (unverified: the man page
+does not say either way, so treat a correction as a second reboot).
 
 (unverified: whether the server a GUI app starts, which runs in the login domain
 rather than the user domain, picks a user-domain value up, and whether `sudo`
