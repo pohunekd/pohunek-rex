@@ -507,9 +507,10 @@ fn check_runtime_dir() -> Check {
 /// (`pohunek-paths`), so the check passes and the detail names that directory;
 /// on Linux the check stays exactly as it was.
 ///
-/// A set-but-empty value is a failure on every platform: `pohunekd` reads the
-/// variable with `var_os` and `validate_env_path` rejects an empty value
-/// (`InvalidPathReason::Empty`), so the macOS fallback never applies to it.
+/// A set-but-empty value is a failure on every platform: `pohunekd` validates
+/// the value (`validate_env_path` in `pohunek-paths`, which returns
+/// `InvalidPathReason::Empty`) instead of falling back, so the macOS fallback
+/// never applies to it.
 fn runtime_dir_check(xdg: Option<&str>, default: Option<String>) -> Check {
     match xdg {
         Some("") => Check {
