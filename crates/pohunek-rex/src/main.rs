@@ -502,12 +502,22 @@ fn check_runtime_dir() -> Check {
 
 /// The `xdg_runtime_dir` check, given the variable and the platform's default.
 ///
-/// An absent (or empty) `XDG_RUNTIME_DIR` is a failure only where the platform
-/// has no fallback. On macOS the daemon defaults to `/private/tmp/pohunek-<uid>`
+/// An absent `XDG_RUNTIME_DIR` is a failure only where the platform has no
+/// fallback. On macOS the daemon defaults to `/private/tmp/pohunek-<uid>`
 /// (`pohunek-paths`), so the check passes and the detail names that directory;
 /// on Linux the check stays exactly as it was.
+///
+/// A set-but-empty value is a failure on every platform: `pohunekd` reads the
+/// variable with `var_os` and `validate_env_path` rejects an empty value
+/// (`InvalidPathReason::Empty`), so the macOS fallback never applies to it.
 fn runtime_dir_check(xdg: Option<&str>, default: Option<String>) -> Check {
-    match xdg.filter(|value| !value.is_empty()) {
+    match xdg {
+        Some("") => Check {
+            name: "xdg_runtime_dir",
+            ok: false,
+            detail: "XDG_RUNTIME_DIR is set but empty, and Pohunek rejects an empty value"
+                .to_string(),
+        },
         Some(value) => Check {
             name: "xdg_runtime_dir",
             ok: true,
@@ -534,7 +544,9 @@ fn runtime_dir_check(xdg: Option<&str>, default: Option<String>) -> Check {
 /// The runtime directory the daemon uses when `XDG_RUNTIME_DIR` is absent.
 ///
 /// macOS defaults to `/private/tmp/pohunek-<uid>`, the rule in `pohunek-paths`;
-/// Linux has no default.
+/// Linux has no default. The rule is copied here rather than shared, because
+/// this crate takes no Pohunek dependency: if the daemon's fallback moves, this
+/// has to move with it.
 fn default_runtime_dir() -> Option<String> {
     #[cfg(target_os = "macos")]
     {
@@ -622,6 +634,20 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_xdg_runtime_dir_is_not_ok_where_a_default_exists() {
+        // `pohunekd` rejects an empty value, so the macOS fallback never applies
+        // to it and the check must not pass by naming that fallback.
+        let check = runtime_dir_check(Some(""), Some("/private/tmp/pohunek-501".to_string()));
+        assert!(!check.ok);
+        assert!(check.detail.contains("empty"), "detail: {}", check.detail);
+        assert!(
+            !check.detail.contains("/private/tmp"),
+            "detail: {}",
+            check.detail
+        );
+    }
+
+    #[test]
     fn the_default_runtime_dir_follows_the_platform() {
         #[cfg(target_os = "macos")]
         {
@@ -639,7 +665,7 @@ mod tests {
     }
 
     #[test]
-    fn macos_without_xdg_runtime_dir_names_the_private_tmp_fallback() {
+    fn an_absent_xdg_runtime_dir_with_a_default_names_it_and_is_ok() {
         let check = runtime_dir_check(None, Some("/private/tmp/pohunek-501".to_string()));
         assert!(check.ok);
         assert!(
