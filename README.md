@@ -13,7 +13,7 @@ What works today, and where it runs:
 | --- | --- | --- |
 | Rex.app on a Mac, `pohunekd` on a remote Linux host | Supported, and the path below | `pohunek-rex-host`, the host bridge, on the Linux host; Rex.app brought its own Rex server |
 | A Rex server and `pohunekd` on the same Linux host | Supported, through the Lua extension | `pohunek-rex` and `lua/pohunek-rex` inside that Rex server |
-| Rex and Pohunek both local on one Mac | Not supported yet | Nothing in this repository |
+| Rex and Pohunek both local on one Mac | Lua extension in place, unverified on a Mac (see [macOS local](#macos-local-what-works-and-what-does-not-yet)) | `pohunek-rex` and `lua/pohunek-rex` in the Mac app's own Rex server |
 
 The bridge is what makes Rex.app usable against sessions that live somewhere
 else: it serves the Rex host protocol on a Unix socket, so Rex.app reaches it
@@ -27,12 +27,14 @@ manual path, and the agent prompt follows the same commands.
 ## What this README was written against
 
 Every command that builds or installs a version is tied to these pins. Nothing
-here follows "latest".
+here follows "latest", with one recorded exception: the macOS local install
+builds from `origin/main` until the code pin below moves past the runtime-dir
+change, and the row says so.
 
 | Item | Pin | How a reader checks it |
 | --- | --- | --- |
-| This repository's code | commit `dcf6dd1b63c62b36e79ceaf6b73ed1e329fbfcca` (the merge of #26) | `git switch --detach dcf6dd1b63c62b36e79ceaf6b73ed1e329fbfcca` |
-| Dependency tree | `Cargo.lock`, sha256 `e8bcde9e55c7a29df362f8935fbec3a726943fa09398c58cb182dbfa2e58c25a` | `sha256sum Cargo.lock`, and `--locked` on every cargo command |
+| This repository's code | commit `dcf6dd1b63c62b36e79ceaf6b73ed1e329fbfcca` (the merge of #26); the macOS local install builds from `origin/main` until this pin moves, see [docs/install-local.md](docs/install-local.md) | `git switch --detach dcf6dd1b63c62b36e79ceaf6b73ed1e329fbfcca` |
+| Dependency tree | the `Cargo.lock` of the pinned checkout, sha256 `e8bcde9e55c7a29df362f8935fbec3a726943fa09398c58cb182dbfa2e58c25a` | `sha256sum Cargo.lock`, and `--locked` on every cargo command; a `main` checkout has its own lock, because the macOS runtime-dir default adds `libc` on macOS |
 | Rust | `1.99.0` | `rust-toolchain.toml`; rustup selects it inside the checkout |
 | Pohunek CLI and daemon | `0.45.0` | `pohunek-client` and `pohunek-protocol` are pinned to tag `v0.45.0`, revision `b7e45fcb84dbb747912201af6ffe863a77b449a3`, in `Cargo.lock`; `doctor`'s `pohunekd` line prints the daemon version and protocol |
 | Rex CLI and server | `0.1.0-preview.25`, API revision `24` | `rex --version` should print `0.1.0-preview.25` (unverified: nobody has recorded that run; it is what would confirm the version) and a Linux host gets Rex from Superlogical; `install` records the revision the lab server reports without comparing it (`install.rs:131-136`); `doctor`'s `rex api` line is the verified check, and it fails unless the recorded revision is `24` (`doctor.rs:546`) |
@@ -51,7 +53,11 @@ here, not a hash: the bridge and the Lua module are written against API revision
 `24`, which is Rex `0.1.0-preview.25`.
 
 The documentation commits after the pinned commit change no code, so the
-commands here and the code they exercise are the same either way.
+commands here and the code they exercise are the same either way. The macOS
+local install is the one exception: the pinned doctor predates the macOS
+runtime-dir change and fails that check on a Mac, so
+[docs/install-local.md](docs/install-local.md) builds that binary from `main`
+until the pin moves.
 
 ## The first five minutes: Rex.app on a Mac, Pohunek on a Linux host
 
@@ -216,13 +222,32 @@ Rex.app itself runs on macOS. The bridge does not:
 - Does not work yet: the bridge on macOS. It needs libsystemd and logind for
   admission, `/proc` for the `fresh` check, and a systemd user unit; none of those
   exist on macOS. `install` and `serve` are not expected to run there.
-- Not supported yet: Rex and Pohunek both local on one Mac. The Lua extension
-  below assumes a Rex server and `pohunekd` on the same host; the spike and the
-  tests ran it on Linux, and it has not been tested on macOS. macOS local mode is
-  planned separately and is not in this repository yet.
+- macOS: Rex and Pohunek both local on one Mac, through the Lua extension below.
+  The module, the macOS example and the paths are in the repository, and the
+  `verify-macos` job builds, clippy-checks and tests `pohunek-rex` on
+  `macos-latest` (not a required check: `main` has no branch protection, and
+  the runner is arm64 only, so Intel Macs are untested). That job does not
+  start a Rex server, load the module or
+  attach to a session, so the acceptance itself is unverified (unverified: no
+  Mac run is recorded; the owner-assisted run in the pull request is what would
+  record it). Each item, and what would verify it:
+  - `pohunek-rex doctor`, run from the Mac app's own Rex server with
+    `POHUNEK_*` unset, reports every check `ok`, `xdg_runtime_dir` included and
+    naming `/private/tmp/pohunek-<uid>` (unverified: the `pohunek_doctor` action
+    inside that server runs it and prints the JSON).
+  - the pickers list the local sessions (unverified: `rex do pohunek_sessions`
+    against that server, or `mode_key` then `s`, prints the list).
+  - an attach tab takes typing and detaches with `Ctrl-]` (unverified: attaching
+    to one session from the picker and pressing `Ctrl-]` is what confirms it).
 
-If you need sessions on a Mac today, run Pohunek on a Linux host and use the
-bridge path above.
+  `examples/init.macos.lua` carries the macOS paths and
+  [docs/install-local.md](docs/install-local.md) has the full steps, including
+  what to check and the two candidate fixes when `pohunek_on_path` fails
+  (unverified too). The pickers and attach tabs are the Lua extension, not the
+  bridge: Rex.app does not list Pohunek sessions as a host on the Mac.
+
+The bridge path above stays the way for Rex.app to reach Pohunek on another
+machine.
 
 ## Let an agent install it
 
@@ -251,10 +276,15 @@ the session, takes typing and detaches with `Ctrl-]`.
   Pohunek session**. Pohunek refuses `stop`, `rename`, `input` and `attach` to a
   caller that sits inside another session's process tree, and `pohunek-rex
   doctor` reports the variable that reveals it.
-- `XDG_RUNTIME_DIR` set, which is how Pohunek finds its socket.
+- `XDG_RUNTIME_DIR` set on Linux, which is how Pohunek finds its socket. On
+  macOS it may be unset: `pohunekd` falls back to `/private/tmp/pohunek-<uid>`,
+  and `pohunek-rex doctor` accepts that, as long as the binary comes from `main`
+  (the pinned doctor predates the change; see the Install steps below). A value
+  that is set but empty fails on both platforms, because `pohunekd` rejects it.
 - `pohunek` on the PATH of the Rex server, because attach tabs run it by bare
   name. `pohunek-rex doctor` checks that this is the same file as the `pohunek`
-  you configure below.
+  you configure below. On macOS Homebrew installs it at
+  `/opt/homebrew/bin/pohunek` on Apple silicon.
 
 ### Install
 
@@ -275,6 +305,20 @@ absolute paths of your machine, and reload the configuration:
 ```sh
 rex config reload
 ```
+
+On macOS, build the binary from `main` instead of the pin, because the pinned
+`pohunek-rex doctor` predates the macOS runtime-dir change and reports
+`xdg_runtime_dir` `ok:false` there. Switch with `git fetch origin` and
+`git switch --detach origin/main` (a plain `main` follows this clone's local
+branch, which predates that change in an older clone), then run the same
+`cargo install --locked --path crates/pohunek-rex` and `cp -r
+lua/pohunek-rex ~/.config/rex/` as above. That checkout also carries
+`examples/init.macos.lua`, which points at the Homebrew `pohunek`
+(`/opt/homebrew/bin/pohunek` on Apple silicon), the `rex` CLI inside the Mac app,
+and a home directory under `/Users/<you>`; the example and those paths are
+unverified on a Mac (unverified: the owner-assisted run; `ls` of the app's
+`Versions/Current` directory confirms the `rex` path).
+[docs/install-local.md](docs/install-local.md) has the full local steps.
 
 ### Actions and keys
 
@@ -371,8 +415,10 @@ pohunek-rex --pohunek-bin "$(command -v pohunek)" doctor
 ```
 
 It prints one JSON object with five checks: that `--pohunek-bin` is executable,
-that it is the same file PATH finds for `pohunek`, that `XDG_RUNTIME_DIR` is set,
-that `POHUNEK_SESSION_ID` is absent, and that `pohunek session list` answers.
+that it is the same file PATH finds for `pohunek`, that the runtime dir
+resolves (`XDG_RUNTIME_DIR`, or the `/private/tmp/pohunek-<uid>` default on
+macOS, while an empty value fails on both), that `POHUNEK_SESSION_ID` is absent,
+and that `pohunek session list` answers.
 
 The other commands are `sessions`, `tree`, `runtimes` and `projects`, which print
 the picker payloads, `open <session-id>`, which reads `{"rex_sessions": ...}`
@@ -384,8 +430,10 @@ print one JSON object on stdout and exit 0; a failure prints one line on stderr
 and exits 1.
 
 If a tab shows `pohunek: command not found`, the Rex server cannot see `pohunek`
-on its PATH. If a tab closes at once, `pohunek attach` exited: run it by hand
-with the session id the tab was labelled with. If a tab that was starting a
+on its PATH. [docs/install-local.md](docs/install-local.md#if-pohunek_on_path-is-not-ok-unverified)
+has what to check inside the server and the two candidate fixes, both
+unverified on a Mac. If a tab closes at once, `pohunek attach` exited: run it by
+hand with the session id the tab was labelled with. If a tab that was starting a
 session failed, it prints the error and waits for `Enter` before it closes.
 
 ## The host bridge
@@ -746,7 +794,8 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 ```
 
-CI runs the build and the clippy step on `ubuntu-latest`.
+CI runs the workspace build and clippy on `ubuntu-latest`, and the
+`pohunek-rex` build, clippy and tests on `macos-latest`.
 
 ## Licence and NOTICE
 
