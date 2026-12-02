@@ -216,13 +216,17 @@ Rex.app itself runs on macOS. The bridge does not:
 - Does not work yet: the bridge on macOS. It needs libsystemd and logind for
   admission, `/proc` for the `fresh` check, and a systemd user unit; none of those
   exist on macOS. `install` and `serve` are not expected to run there.
-- Not supported yet: Rex and Pohunek both local on one Mac. The Lua extension
-  below assumes a Rex server and `pohunekd` on the same host; the spike and the
-  tests ran it on Linux, and it has not been tested on macOS. macOS local mode is
-  planned separately and is not in this repository yet.
+- Works on macOS: Rex and Pohunek both local on one Mac, through the Lua
+  extension below. The Mac app's own Rex server loads the module, the module
+  reaches `pohunekd` on the same Mac, and `pohunek-rex doctor` accepts the
+  `/private/tmp/pohunek-<uid>` runtime dir that macOS defaults to.
+  `examples/init.macos.lua` carries the macOS paths, and
+  [docs/install-local.md](docs/install-local.md) has the full steps. The pickers
+  and attach tabs are the Lua extension, not the bridge: Rex.app does not list
+  Pohunek sessions as a host on the Mac.
 
-If you need sessions on a Mac today, run Pohunek on a Linux host and use the
-bridge path above.
+The bridge path above stays the way for Rex.app to reach Pohunek on another
+machine.
 
 ## Let an agent install it
 
@@ -251,10 +255,13 @@ the session, takes typing and detaches with `Ctrl-]`.
   Pohunek session**. Pohunek refuses `stop`, `rename`, `input` and `attach` to a
   caller that sits inside another session's process tree, and `pohunek-rex
   doctor` reports the variable that reveals it.
-- `XDG_RUNTIME_DIR` set, which is how Pohunek finds its socket.
+- `XDG_RUNTIME_DIR` set on Linux, which is how Pohunek finds its socket. On
+  macOS it may be unset: `pohunekd` falls back to `/private/tmp/pohunek-<uid>`,
+  and `pohunek-rex doctor` accepts that.
 - `pohunek` on the PATH of the Rex server, because attach tabs run it by bare
   name. `pohunek-rex doctor` checks that this is the same file as the `pohunek`
-  you configure below.
+  you configure below. On macOS Homebrew installs it at
+  `/opt/homebrew/bin/pohunek` on Apple silicon.
 
 ### Install
 
@@ -275,6 +282,12 @@ absolute paths of your machine, and reload the configuration:
 ```sh
 rex config reload
 ```
+
+On macOS, paste `examples/init.macos.lua` instead: it points at the Homebrew
+`pohunek` (`/opt/homebrew/bin/pohunek` on Apple silicon), the `rex` CLI inside
+the Mac app, and a home directory under `/Users/<you>`. The example was added
+after the pin above, so copy it from `main` if the checkout predates it.
+[docs/install-local.md](docs/install-local.md) has the full local steps.
 
 ### Actions and keys
 
@@ -371,8 +384,10 @@ pohunek-rex --pohunek-bin "$(command -v pohunek)" doctor
 ```
 
 It prints one JSON object with five checks: that `--pohunek-bin` is executable,
-that it is the same file PATH finds for `pohunek`, that `XDG_RUNTIME_DIR` is set,
-that `POHUNEK_SESSION_ID` is absent, and that `pohunek session list` answers.
+that it is the same file PATH finds for `pohunek`, that the runtime dir
+resolves (`XDG_RUNTIME_DIR`, or the `/private/tmp/pohunek-<uid>` default on
+macOS), that `POHUNEK_SESSION_ID` is absent, and that `pohunek session list`
+answers.
 
 The other commands are `sessions`, `tree`, `runtimes` and `projects`, which print
 the picker payloads, `open <session-id>`, which reads `{"rex_sessions": ...}`
