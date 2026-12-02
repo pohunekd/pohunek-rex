@@ -622,6 +622,23 @@ mod tests {
     }
 
     #[test]
+    fn the_default_runtime_dir_follows_the_platform() {
+        #[cfg(target_os = "macos")]
+        {
+            // SAFETY: `geteuid` takes no arguments and cannot fail.
+            let uid = unsafe { libc::geteuid() };
+            assert_eq!(
+                default_runtime_dir(),
+                Some(format!("/private/tmp/pohunek-{uid}"))
+            );
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert_eq!(default_runtime_dir(), None);
+        }
+    }
+
+    #[test]
     fn macos_without_xdg_runtime_dir_names_the_private_tmp_fallback() {
         let check = runtime_dir_check(None, Some("/private/tmp/pohunek-501".to_string()));
         assert!(check.ok);
