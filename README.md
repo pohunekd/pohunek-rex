@@ -142,8 +142,8 @@ systemctl --user enable --now pohunek-rex-host.service
 systemd unit directory (`install.rs:5-6`). The prompt in
 [docs/agent-install.md](docs/agent-install.md) has the agent run `link` and
 `daemon-reload` itself and stop before `enable --now`; this README and the prompt
-agree on that boundary: the agent links, the owner enables. Hand these three
-commands to the owner when you do this by hand:
+agree on that boundary: in the prompt the agent links and the owner enables,
+and when you do all of this by hand the owner runs all three commands:
 
 ### Step 4: prove it
 
@@ -231,8 +231,9 @@ coding agent (Claude Code, Pi, Codex, and so on). It makes the agent check the
 preconditions, build the pinned commit, run `install`, link the unit, prove the
 result with `doctor`, and report. It stops before enabling the unit, which stays
 the owner's step. Linking the unit (`systemctl --user link` + `daemon-reload`) is
-the agent's step in the prompt, so the prompt and this file agree: the agent links,
-the owner enables.
+the agent's step in the prompt, so the prompt and this file agree on that
+boundary: in the prompt the agent links and the owner enables; by hand the owner
+runs all three.
 
 ## The Lua extension: a Rex server and Pohunek on one host
 
@@ -423,10 +424,11 @@ or invalid: there is no default for a security-relevant value.
 | `fake` | `true` answers with the fixed spike session instead of Pohunek. A development aid; a deployment leaves it `false`. |
 | `log_level` | `debug`, `info`, `warn` or `error`; defaults to `info`. `info` records one line per request. `debug` also records the kind of every `block.event`, with the names of its payload fields and never their values, and every HTTP request, which is what a diagnosis of Rex.app's own behaviour needs. |
 
-### Enable it (owner)
+### Enable it (by hand: the owner; in the prompt: the agent links, the owner enables)
 
-The unit is written next to the config. An agent never enables or starts it; the
-owner runs:
+The unit is written next to the config. The agent that follows
+[docs/agent-install.md](docs/agent-install.md) runs the first two commands and
+stops; `enable --now` is always the owner's. By hand, the owner runs all three:
 
 ```sh
 systemctl --user link ~/.config/pohunek-rex-host/pohunek-rex-host.service
@@ -457,7 +459,7 @@ deployment and a running one are not the same thing:
   byte: build, skip the `install -m` line, restart, and the previous build keeps
   serving while every path-based check stays green. A missing unit file, another
   config, another build, or an `ExecStart` with no `--config` all fail.
-- `service` asks systemd about the unit *name*. Until the owner runs
+- `service` asks systemd about the unit *name*. Until the unit is linked with
   `systemctl --user link` and `daemon-reload`, systemd knows no unit under that
   name and the check fails with those two commands; a unit that is linked but
   not enabled is `ok` with the `enable --now` hint, because a unit the owner
@@ -480,10 +482,10 @@ deployment and a running one are not the same thing:
   is what keeps `fresh` right after a `restart`, which returns at the fork, and
   after a `cp -p` of a new binary.
 
-`install` never runs `doctor`: it writes the files and prints the commands the
-owner runs. So `doctor` runs when the owner asks, after the install and after an
-upgrade, and it reports the state it finds - including the state before the
-owner has linked and enabled the unit.
+`install` never runs `doctor`: it writes the files and prints the commands that
+link and enable the unit. So `doctor` runs after the install and after an
+upgrade, and it reports the state it finds - including the state before the unit
+has been linked and enabled.
 
 ### Upgrade it
 
