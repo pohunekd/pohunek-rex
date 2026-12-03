@@ -78,6 +78,7 @@ jobs:
       version: ${{ steps.version.outputs.version }}
       pohunek_version: ${{ steps.pohunek.outputs.version }}
       pohunek_revision: ${{ steps.pohunek.outputs.revision }}
+      pohunek_kind: ${{ steps.pohunek.outputs.kind }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
@@ -131,19 +132,63 @@ jobs:
 
       # The notes name the Pohunek version and commit the bridge links. Both
       # come from Cargo.lock, the same source the build uses, so the notes
-      # cannot name a pin the binary does not carry.
+      # cannot name a pin the binary does not carry. The pin may be a tag or a
+      # revision; a revision has no release page, so it is named by its commit.
       - name: Resolve the Pohunek pin
         id: pohunek
         shell: bash
+        env:
+          POHUNEK_REPO: zajca/pohunek
         run: |
           set -euo pipefail
-          pins="$(sed -n 's|^source = "git+https://github.com/zajca/pohunek?tag=\(v[0-9][0-9.]*\)#\([0-9a-f]\{40\}\)"$|\1 \2|p' Cargo.lock | LC_ALL=C sort -u)"
-          if [ "$(printf '%s\n' "$pins" | grep -c . || true)" != 1 ]; then
-            echo "::error::Cargo.lock must pin exactly one pohunek tag, found: '$pins'"
+          sources="$(grep -F 'source = "git+https://github.com/zajca/pohunek?' Cargo.lock | LC_ALL=C sort -u)"
+          count="$(printf '%s\n' "$sources" | grep -c . || true)"
+          if [ "$count" != 1 ]; then
+            echo "::error::Cargo.lock must pin exactly one pohunek git source, found: '$sources'"
             exit 1
           fi
-          echo "version=${pins%% *}" >> "$GITHUB_OUTPUT"
-          echo "revision=${pins##* }" >> "$GITHUB_OUTPUT"
+          src="$sources"
+          revision="${src##*#}"
+          revision="${revision%\"}"
+          ref="${src#*pohunek?}"
+          ref="${ref%%#*}"
+          kind="${ref%%=*}"
+          value="${ref#*=}"
+          case "$kind" in
+            tag) version="$value" ;;
+            rev)
+              version="$(awk '/^name = "pohunek-client"$/{getline; if ($1 == "version") {gsub(/"/, "", $3); print $3}}' Cargo.lock | head -1)"
+              # A revision nobody can place is a mystery, not a pin: it must be
+              # on the core's main. A revision that lives only on a side branch
+              # would build code nobody merged.
+              if ! git fetch -q --no-tags --filter=blob:none \
+                  "https://github.com/$POHUNEK_REPO" \
+                  "+refs/heads/main:refs/remotes/pohunek/main"; then
+                echo "::error::cannot fetch $POHUNEK_REPO main to place the revision $value"
+                exit 1
+              fi
+              if ! git cat-file -e "$value^{commit}" 2>/dev/null \
+                || ! git merge-base --is-ancestor "$value" refs/remotes/pohunek/main; then
+                echo "::error::the pohunek revision $value is not on $POHUNEK_REPO main"
+                exit 1
+              fi
+              ;;
+            *)
+              echo "::error::the pohunek pin is neither a tag nor a rev: '$ref'"
+              exit 1
+              ;;
+          esac
+          if ! printf '%s' "$revision" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "::error::the pohunek pin has no 40-character revision: '$revision'"
+            exit 1
+          fi
+          if [ -z "$version" ]; then
+            echo "::error::could not read the pohunek-client version for the revision pin"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+          echo "kind=$kind" >> "$GITHUB_OUTPUT"
 
       # The release notes repeat the compatibility row; a README that moved on
       # without this workflow would publish notes that contradict the docs. The
@@ -486,14 +531,20 @@ jobs:
         env:
           POHUNEK_VERSION: ${{ needs.meta.outputs.pohunek_version }}
           POHUNEK_REVISION: ${{ needs.meta.outputs.pohunek_revision }}
+          POHUNEK_KIND: ${{ needs.meta.outputs.pohunek_kind }}
         run: |
           set -euo pipefail
+          if [ "$POHUNEK_KIND" = tag ]; then
+            pohunek_cell="[\`$POHUNEK_VERSION\`](https://github.com/zajca/pohunek/releases/tag/$POHUNEK_VERSION) (\`$POHUNEK_REVISION\`)"
+          else
+            pohunek_cell="\`$POHUNEK_VERSION\` at [\`$POHUNEK_REVISION\`](https://github.com/zajca/pohunek/commit/$POHUNEK_REVISION)"
+          fi
           cat > "$RUNNER_TEMP/notes.md" <<EOF
           Pohunek Rex $VERSION, built from commit \`$COMMIT\`.
 
           | Rex repo commit/tag | Pohunek version and commit | Rex server and API revision |
           | --- | --- | --- |
-          | [\`$TAG\`](https://github.com/$GH_REPO/releases/tag/$TAG) (\`$COMMIT\`) | [\`$POHUNEK_VERSION\`](https://github.com/zajca/pohunek/releases/tag/$POHUNEK_VERSION) (\`$POHUNEK_REVISION\`) | \`$REX_SERVER_VERSION\`, revision $REX_API_REVISION |
+          | [\`$TAG\`](https://github.com/$GH_REPO/releases/tag/$TAG) (\`$COMMIT\`) | $pohunek_cell | \`$REX_SERVER_VERSION\`, revision $REX_API_REVISION |
 
           The Linux archives are built on Ubuntu 22.04 and need glibc 2.35 or
           newer. Each archive ships with a \`.sha256\` file beside it. Verify a

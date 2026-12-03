@@ -21,8 +21,13 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 libc = "0.2.191"
-pohunek-client = { git = "https://github.com/zajca/pohunek", tag = "v0.45.0" }
-pohunek-protocol = { git = "https://github.com/zajca/pohunek", tag = "v0.45.0" }
+# The pin is a revision, not a tag: no core tag carries the aarch64 st_nlink
+# fix (#2557, 08b138219) that lets this crate build on aarch64 Linux. Exit
+# rule: return to a tag on the first core release whose tag contains
+# 08b138219. The release workflow refuses a revision that is not on
+# zajca/pohunek main.
+pohunek-client = { git = "https://github.com/zajca/pohunek", rev = "99514e6bc1965d6c8dad794aa69acb47b1503799" }
+pohunek-protocol = { git = "https://github.com/zajca/pohunek", rev = "99514e6bc1965d6c8dad794aa69acb47b1503799" }
 pohunek-rex = { path = "../pohunek-rex" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

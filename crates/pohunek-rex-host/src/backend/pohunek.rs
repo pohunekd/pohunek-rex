@@ -80,6 +80,8 @@ impl Pohunek {
         let infos = client
             .call::<SessionList>(SessionListParams {
                 filters: Vec::new(),
+                limit: None,
+                cursor: None,
             })
             .await
             .map_err(fail)?;
@@ -111,6 +113,8 @@ impl Pohunek {
         let infos = client
             .call::<SessionList>(SessionListParams {
                 filters: Vec::new(),
+                limit: None,
+                cursor: None,
             })
             .await
             .map_err(fail)?;
@@ -173,6 +177,8 @@ impl Pohunek {
         let infos = client
             .call::<SessionList>(SessionListParams {
                 filters: vec![SessionListFilter::Id(pohunek_id.to_string())],
+                limit: None,
+                cursor: None,
             })
             .await
             .map_err(fail)?;

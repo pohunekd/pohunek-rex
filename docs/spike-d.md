@@ -272,7 +272,7 @@ scope, not only the session leader, is admitted.
 | Rex.app not verified | The CLI accepted everything; the app may ask for methods or fields the CLI does not | G1 must be repeated with Rex.app before any release |
 | ID hashing | Rex needs UUIDs, Pohunek has `s-…` IDs | The hash is stable; document that changing it breaks restored Rex sessions |
 | Revision fan-out | One event per Rex session per Pohunek event | Send one server-level event, or only the affected session, once Rex.app's reaction is known |
-| Pohunek pin | The bridge links `v0.45.0`, protocol `5..=5` | The go decision includes a tag-bump procedure and a rebuild on every protocol bump |
+| Pohunek pin | The bridge links `v0.45.0`, protocol `5..=5` | The pin is a revision on core `main` while no tag carries the aarch64 fix; the README states the exit rule, and every protocol bump needs a rebuild |
 | Attach rights | Attaching a session outside the bridge's own subtree is refused with `runtime/session_right_denied` while the bridge runs inside a Pohunek session | Keep that placement only as a development aid; a deployment needs the per-client rights mapping below, not a bridge outside the tree |
 | Input fallback | Without an open data connection for that block, `write` falls back to `session.input`, which applies agent submit framing | Keep a data connection open per visible block, as Rex does; the bridge keys one sender per (client, block), so a second block never takes the first one's sender |
 | Agent status not bridged | `program_status` returns no records, and Pohunek's `activity`/OSC 7501 data never reaches Rex, so an agent's blocked state would not show in the Rex UI | Map `activity` and the `agent_state` events to `program_status` records in phase 2 |
