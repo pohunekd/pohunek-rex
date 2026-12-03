@@ -1,0 +1,609 @@
+name: Release
+
+# Triggered by pushing a `vX.Y.Z` tag, and by `workflow_dispatch` as a dry run.
+#
+# The flow has producing jobs and one writer:
+#
+#   meta       resolves the workspace version; a tag must be exactly v<version>;
+#   verify     fmt, clippy and test on the tagged commit (a tag push does not
+#              run ci.yml, so the gate is duplicated here);
+#   build      one job per supported target: builds the binaries, stages the
+#              archive, writes its .sha256 and uploads both as a workflow
+#              artifact;
+#   attest     downloads every built asset, checks the checksums and attests
+#              the exact bytes with `actions/attest-build-provenance`, then
+#              uploads the attested set as one artifact;
+#   publish    a tag run only: the single job with `contents: write`. It checks
+#              the asset list and checksums, verifies every attestation, creates
+#              a DRAFT release, requires exactly one draft for the tag, uploads
+#              exactly those assets, verifies name, size and digest through the
+#              API, and only then publishes. A later failure removes the draft
+#              this run created, so a visible release is either complete or
+#              absent; if the draft step itself fails after creating one, the
+#              draft is left for a human because the run cannot tell which
+#              draft is its own, and the next run refuses the tag until it is
+#              removed.
+#
+# A `workflow_dispatch` run on a branch is a dry run: it builds and attests
+# every asset and stops after `attest`, so nothing is published. The first tag,
+# `v0.1.0`, waits for the owner's release GO (plan decision D4). That GO is
+# procedural: no environment or ruleset requires an approval today, and
+# docs/release.md records what is enforced instead and what an owner would set
+# up to make the GO a real gate.
+#
+# Assets per tag `vX.Y.Z`, named the way `releases.config.json` on pohunek.dev
+# expects for the `rex` product:
+#
+#   pohunek-rex-<version>-x86_64-unknown-linux-gnu.tar.gz
+#   pohunek-rex-<version>-aarch64-unknown-linux-gnu.tar.gz
+#   pohunek-rex-<version>-aarch64-apple-darwin.tar.gz
+#
+# Each archive holds `pohunek-rex`, `pohunek-rex-host` (Linux only, the bridge
+# does not build on macOS), `lua/pohunek-rex/`, `examples/`, `LICENSE` and
+# `NOTICE`. Each asset gets a `.sha256` beside it. The archives are
+# deterministic per host type: packaging/archive stamps them with the commit
+# time and normalizes owners and modes, so one commit yields one set of bytes
+# on one tar flavor and zlib, not across Linux and macOS.
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+  workflow_dispatch:
+
+permissions: {}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+  # rust-cache strips incremental artifacts before persisting them anyway.
+  CARGO_INCREMENTAL: "0"
+  # Keep equal to the build matrix below and to the compatibility row in the
+  # README; the release notes carry this row.
+  RELEASE_TARGETS: >-
+    x86_64-unknown-linux-gnu
+    aarch64-unknown-linux-gnu
+    aarch64-apple-darwin
+  # Documented in README.md; `meta` refuses a release when the docs drift.
+  REX_SERVER_VERSION: "0.1.0-preview.25"
+  REX_API_REVISION: "24"
+
+jobs:
+  meta:
+    name: Resolve the version
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      pohunek_version: ${{ steps.pohunek.outputs.version }}
+      pohunek_revision: ${{ steps.pohunek.outputs.revision }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          # The tag must be checked against main, so the whole history comes
+          # along; `fetch-depth: 0` also fetches the branch heads.
+          fetch-depth: 0
+          persist-credentials: false
+
+      # A tag can be pushed at any commit, including the head of an unmerged
+      # PR. Only a commit that is already on main may become a release, so the
+      # decision to merge is the decision to allow the tag.
+      - name: Require the tag to point at a commit on main
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin "+refs/heads/main:refs/remotes/origin/main"
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main; then
+            echo "::error::tag $GITHUB_REF_NAME points at $GITHUB_SHA, which is not reachable from main"
+            exit 1
+          fi
+
+      # The release version is the version of the two crates, and a tag run
+      # requires the tag to be exactly v<that version>.
+      - name: Resolve and check the version
+        id: version
+        shell: bash
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          crate_version() { sed -n 's/^version = "\([^"]*\)"$/\1/p' "$1" | head -n 1; }
+          version="$(crate_version crates/pohunek-rex/Cargo.toml)"
+          host_version="$(crate_version crates/pohunek-rex-host/Cargo.toml)"
+          case "$version" in
+            '' | .* | *. | *..* | *[!0-9.]*)
+              echo "::error::crates/pohunek-rex/Cargo.toml version is not X.Y.Z: '$version'"
+              exit 1
+              ;;
+          esac
+          if [ "$host_version" != "$version" ]; then
+            echo "::error::pohunek-rex $version and pohunek-rex-host $host_version must carry one version"
+            exit 1
+          fi
+          if [ "$REF_TYPE" = tag ] && [ "$REF_NAME" != "v$version" ]; then
+            echo "::error::tag $REF_NAME does not match v$version from crates/pohunek-rex/Cargo.toml"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      # The notes name the Pohunek version and commit the bridge links. Both
+      # come from Cargo.lock, the same source the build uses, so the notes
+      # cannot name a pin the binary does not carry.
+      - name: Resolve the Pohunek pin
+        id: pohunek
+        shell: bash
+        run: |
+          set -euo pipefail
+          pins="$(sed -n 's|^source = "git+https://github.com/zajca/pohunek?tag=\(v[0-9][0-9.]*\)#\([0-9a-f]\{40\}\)"$|\1 \2|p' Cargo.lock | LC_ALL=C sort -u)"
+          if [ "$(printf '%s\n' "$pins" | grep -c . || true)" != 1 ]; then
+            echo "::error::Cargo.lock must pin exactly one pohunek tag, found: '$pins'"
+            exit 1
+          fi
+          echo "version=${pins%% *}" >> "$GITHUB_OUTPUT"
+          echo "revision=${pins##* }" >> "$GITHUB_OUTPUT"
+
+      # The release notes repeat the compatibility row; a README that moved on
+      # without this workflow would publish notes that contradict the docs. The
+      # release tag in the README is checked too, because it is a literal the
+      # workflow cannot derive before the first release exists.
+      - name: Check the compatibility pins are documented
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          POHUNEK_VERSION: ${{ steps.pohunek.outputs.version }}
+          POHUNEK_REVISION: ${{ steps.pohunek.outputs.revision }}
+        run: |
+          set -euo pipefail
+          for pin in \
+            "$POHUNEK_VERSION" \
+            "$POHUNEK_REVISION" \
+            "$REX_SERVER_VERSION" \
+            "revision \`$REX_API_REVISION\`" \
+            "\`v$VERSION\`"; do
+            if ! grep -RFq -- "$pin" README.md docs; then
+              echo "::error::the README and docs do not carry '$pin', which the release notes assert; update them together"
+              exit 1
+            fi
+          done
+
+  verify:
+    name: fmt + clippy + test
+    needs: [meta]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          channel="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
+          test -n "$channel"
+          rustup toolchain install "$channel" --profile minimal \
+            --component clippy --component rustfmt --no-self-update
+          rustc --version
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace --locked
+
+  build:
+    name: Build ${{ matrix.target }}
+    needs: [meta, verify]
+    # Native builds only: no cross toolchain and no emulation, so the binaries
+    # link against the glibc of the image that built them. The Linux images are
+    # 22.04 (glibc 2.35) rather than latest, so the archive runs on an older
+    # host; a Linux archive therefore needs glibc 2.35 or newer. macos-15 is the
+    # arm64 image.
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-22.04
+            machine: x86_64
+            host_bridge: true
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-22.04-arm
+            machine: aarch64
+            host_bridge: true
+          - target: aarch64-apple-darwin
+            runner: macos-15
+            machine: arm64
+            host_bridge: false
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+
+      - name: Check the runner architecture
+        shell: bash
+        run: |
+          set -euo pipefail
+          machine="$(uname -m)"
+          if [ "$machine" != "${{ matrix.machine }}" ]; then
+            echo "::error::${{ matrix.target }} needs ${{ matrix.machine }}, this runner is $machine"
+            exit 1
+          fi
+
+      - name: Install the pinned toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          channel="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
+          test -n "$channel"
+          rustup toolchain install "$channel" --profile minimal --no-self-update
+          rustc --version
+
+      - name: Build the binaries
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          HOST_BRIDGE: ${{ matrix.host_bridge }}
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --target "$TARGET" -p pohunek-rex --bin pohunek-rex
+          if [ "$HOST_BRIDGE" = true ]; then
+            cargo build --release --locked --target "$TARGET" \
+              -p pohunek-rex-host --bin pohunek-rex-host
+          fi
+
+      - name: Stage and archive
+        id: package
+        shell: bash
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+          TARGET: ${{ matrix.target }}
+          HOST_BRIDGE: ${{ matrix.host_bridge }}
+        run: |
+          set -euo pipefail
+          name="pohunek-rex-$VERSION-$TARGET"
+          bindir="target/$TARGET/release"
+          staging_root="target/release-staging"
+          staging="$staging_root/$name"
+          rm -rf "$staging_root"
+          mkdir -p "$staging/lua"
+          cp "$bindir/pohunek-rex" "$staging/pohunek-rex"
+          if [ "$HOST_BRIDGE" = true ]; then
+            cp "$bindir/pohunek-rex-host" "$staging/pohunek-rex-host"
+          fi
+          cp -R lua/pohunek-rex "$staging/lua/pohunek-rex"
+          cp -R examples "$staging/examples"
+          cp LICENSE NOTICE "$staging/"
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          export SOURCE_DATE_EPOCH
+          sh packaging/archive "$staging_root" "$name" dist
+
+          # The archive is the staged tree byte for byte, and the staged tree
+          # carries the members the README and the release notes promise.
+          listing="$RUNNER_TEMP/listing.txt"
+          tar -tzf "dist/$name.tar.gz" | sed 's|/$||' | LC_ALL=C sort > "$listing"
+          ( cd "$staging_root" && find "$name" -print | LC_ALL=C sort ) > "$RUNNER_TEMP/staged.txt"
+          diff -u "$RUNNER_TEMP/staged.txt" "$listing"
+          for required in \
+            "$name/pohunek-rex" \
+            "$name/lua/pohunek-rex/init.lua" \
+            "$name/examples/init.lua" \
+            "$name/LICENSE" \
+            "$name/NOTICE"; do
+            if ! grep -Fxq "$required" "$listing"; then
+              echo "::error::the archive is missing $required"
+              exit 1
+            fi
+          done
+          {
+            printf '%s\n' LICENSE NOTICE examples lua pohunek-rex
+            if [ "$HOST_BRIDGE" = true ]; then printf '%s\n' pohunek-rex-host; fi
+          } | LC_ALL=C sort > "$RUNNER_TEMP/top-wanted.txt"
+          sed -n "s|^$name/\([^/]*\).*|\1|p" "$listing" | LC_ALL=C sort -u > "$RUNNER_TEMP/top.txt"
+          diff -u "$RUNNER_TEMP/top-wanted.txt" "$RUNNER_TEMP/top.txt"
+
+          if command -v sha256sum >/dev/null 2>&1; then
+            ( cd dist && sha256sum -c "$name.tar.gz.sha256" )
+          else
+            ( cd dist && shasum -a 256 -c "$name.tar.gz.sha256" )
+          fi
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the archive and checksum
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets-${{ matrix.target }}
+          path: |
+            dist/${{ steps.package.outputs.name }}.tar.gz
+            dist/${{ steps.package.outputs.name }}.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+  attest:
+    name: Attest the release assets
+    needs: [meta, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # The only jobs with the OIDC and attestation scopes. No checkout and no
+    # repository code: it downloads the built bytes, checks them and attests.
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download the built assets
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-assets-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/assets
+
+      - name: Check the assets and their checksums
+        shell: bash
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/assets"
+          test -z "$(find . -mindepth 1 ! -type f -print)"
+          test -z "$(find . -mindepth 2 -print)"
+          archives="$(find . -maxdepth 1 -type f -name '*.tar.gz' | wc -l)"
+          checksums="$(find . -maxdepth 1 -type f -name '*.tar.gz.sha256' | wc -l)"
+          test "$archives" = "$checksums"
+          sha256sum -c ./*.sha256
+
+          # A dry run is the only place that sees the matrix and the target
+          # list together before a tag exists, so a drifted RELEASE_TARGETS
+          # must fail here rather than in `publish`, after the tag is pushed.
+          want="$RUNNER_TEMP/targets-wanted.txt"
+          : > "$want"
+          for target in $RELEASE_TARGETS; do
+            printf '%s\n' "pohunek-rex-$VERSION-$target.tar.gz" >> "$want"
+          done
+          LC_ALL=C sort -o "$want" "$want"
+          find . -maxdepth 1 -type f -name '*.tar.gz' -printf '%f\n' | LC_ALL=C sort > "$RUNNER_TEMP/targets-present.txt"
+          diff -u "$want" "$RUNNER_TEMP/targets-present.txt"
+
+      # Build provenance over the exact bytes that are published. The signer is
+      # this workflow, so `gh attestation verify` with `--signer-workflow
+      # pohunekd/pohunek-rex/.github/workflows/release.yml` accepts only an
+      # asset built here.
+      - name: Attest the release assets
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/assets/*
+
+      # The single artifact a dry run downloads. A tag run's publish job takes
+      # the same bytes, so what it publishes is what was attested.
+      - name: Upload the attested assets
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets
+          path: ${{ runner.temp }}/assets
+          if-no-files-found: error
+          retention-days: 7
+
+  # The one writer. It needs every producer and the attestation, runs no
+  # repository code and no downloaded program, and leaves a visible release
+  # only when every verification passed.
+  publish:
+    name: Publish the release
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [meta, verify, build, attest]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # The release GO (plan decision D4) is procedural today, not enforced.
+    # This repository has no environments and no rulesets, so GitHub creates
+    # `release` on first use without protection rules and the job waits on
+    # nothing. What the workflow does enforce is the tag/crate-version match,
+    # the main-reachability check in `meta`, and the draft, digest and
+    # provenance checks below. To make the GO a real gate the owner has to add
+    # required reviewers to this environment; docs/release.md records that.
+    environment: release
+    permissions:
+      contents: write
+      attestations: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+      VERSION: ${{ needs.meta.outputs.version }}
+      COMMIT: ${{ github.sha }}
+    steps:
+      - name: Download the attested assets
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-assets
+          path: ${{ runner.temp }}/assets
+
+      # The target list is the only list of files: exactly one archive and one
+      # checksum per target, every checksum matching, nothing else in the tree.
+      - name: Check the assets against the target list
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/assets"
+          test -z "$(find . -mindepth 1 ! -type f -print)"
+          test -z "$(find . -mindepth 2 -print)"
+          sha256sum -c ./*.sha256
+          want="$RUNNER_TEMP/wanted.txt"
+          : > "$want"
+          for target in $RELEASE_TARGETS; do
+            name="pohunek-rex-$VERSION-$target"
+            test -f "$name.tar.gz"
+            test -f "$name.tar.gz.sha256"
+            printf '%s\n' "$name.tar.gz" "$name.tar.gz.sha256" >> "$want"
+          done
+          LC_ALL=C sort -o "$want" "$want"
+          find . -maxdepth 1 -type f -printf '%f\n' | LC_ALL=C sort > "$RUNNER_TEMP/present.txt"
+          diff -u "$want" "$RUNNER_TEMP/present.txt"
+
+      # Every published file has provenance from this workflow at this commit.
+      - name: Verify the provenance of every asset
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/assets"
+          for file in ./*; do
+            gh attestation verify "$file" --repo "$GH_REPO" \
+              --signer-workflow "$GH_REPO/.github/workflows/release.yml" \
+              --signer-digest "$COMMIT" \
+              --source-ref "$GITHUB_REF" \
+              --source-digest "$COMMIT" \
+              --deny-self-hosted-runners > /dev/null
+          done
+
+      # `releases` lists drafts too, unlike the tag endpoint; a leftover draft
+      # of this tag blocks the run (delete it, then rerun).
+      - name: Refuse a moved tag or an existing release
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)" = "$COMMIT"
+          existing="$(gh api --paginate "repos/$GH_REPO/releases" --jq '.[] | select(.tag_name == env.TAG) | .id')"
+          test -z "$existing"
+
+      # The notes carry the full commit sha and the compatibility row, so a
+      # downloaded archive can be matched to the code and the versions it was
+      # built for. Only facts a doc or Cargo.lock records go in: the Pohunek
+      # pin comes from Cargo.lock and the Rex server version from the README.
+      # Nothing claims a protocol or an app version nobody measured.
+      - name: Write the release notes
+        shell: bash
+        env:
+          POHUNEK_VERSION: ${{ needs.meta.outputs.pohunek_version }}
+          POHUNEK_REVISION: ${{ needs.meta.outputs.pohunek_revision }}
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/notes.md" <<EOF
+          Pohunek Rex $VERSION, built from commit \`$COMMIT\`.
+
+          | Rex repo commit/tag | Pohunek version and commit | Rex server and API revision |
+          | --- | --- | --- |
+          | [\`$TAG\`](https://github.com/$GH_REPO/releases/tag/$TAG) (\`$COMMIT\`) | [\`$POHUNEK_VERSION\`](https://github.com/zajca/pohunek/releases/tag/$POHUNEK_VERSION) (\`$POHUNEK_REVISION\`) | \`$REX_SERVER_VERSION\`, revision $REX_API_REVISION |
+
+          The Linux archives are built on Ubuntu 22.04 and need glibc 2.35 or
+          newer. Each archive ships with a \`.sha256\` file beside it. Verify a
+          download:
+
+          \`\`\`sh
+          sha256sum -c pohunek-rex-$VERSION-x86_64-unknown-linux-gnu.tar.gz.sha256
+          gh attestation verify pohunek-rex-$VERSION-x86_64-unknown-linux-gnu.tar.gz \\
+            --repo $GH_REPO \\
+            --signer-workflow $GH_REPO/.github/workflows/release.yml \\
+            --source-ref refs/tags/$TAG
+          \`\`\`
+
+          The archives hold \`pohunek-rex\`, \`pohunek-rex-host\` (Linux only),
+          \`lua/pohunek-rex/\`, \`examples/\`, \`LICENSE\` and \`NOTICE\`.
+
+          ## Known limits
+
+          - [#25](https://github.com/$GH_REPO/issues/25): a refresh that changes
+            more than 64 sessions can drop events for a slow control client, so
+            that client keeps an old view until the next change.
+          - [#17](https://github.com/$GH_REPO/issues/17): low-severity follow-ups
+            from the #16 review: the install status probe has no timeout, the
+            systemd unit does not escape every quoted character, a doctor test
+            hard-codes revision 24, and install records a lab revision mismatch
+            instead of refusing it.
+          - [#14](https://github.com/$GH_REPO/issues/14): the phase-2 umbrella
+            for this bridge stays open; this release is the bridge it tracks.
+
+          EOF
+
+      - name: Create the draft release
+        id: draft
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release create "$TAG" --draft --verify-tag --title "$TAG" \
+            --notes-file "$RUNNER_TEMP/notes.md"
+          # `releases/tags/$TAG` can resolve to any release with that tag, and
+          # GitHub allows more than one draft per tag. Take the id from the
+          # draft-filtered list and require exactly one, before any upload: a
+          # wrong draft would publish to the wrong release, which is worse
+          # than a failed run. Two drafts are a hard error on purpose; a human
+          # deletes the extra one because guessing which draft is ours is how
+          # the wrong release gets published.
+          ids="$(gh api --paginate "repos/$GH_REPO/releases" --jq '.[] | select(.tag_name == env.TAG and .draft) | .id')"
+          count="$(printf '%s\n' "$ids" | grep -c . || true)"
+          if [ "$count" != 1 ]; then
+            echo "::error::expected exactly one draft for $TAG after creating it, found $count: ${ids:-none}; delete the extra drafts and rerun"
+            exit 1
+          fi
+          echo "id=$ids" >> "$GITHUB_OUTPUT"
+
+      - name: Upload exactly the assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/assets"
+          # The draft step just proved there is exactly one draft for this tag,
+          # so the tag names that draft and nothing else.
+          gh release upload "$TAG" ./*
+
+      # The draft must hold exactly the downloaded set: same names, digests and
+      # sizes, read back through the releases API.
+      - name: Verify the draft against the assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/assets"
+          want="$(for file in *; do printf '%s sha256:%s %s\n' "$file" "$(sha256sum "$file" | cut -d' ' -f1)" "$(stat -c %s "$file")"; done | LC_ALL=C sort)"
+          have="$(gh api --paginate "repos/$GH_REPO/releases" --jq '.[] | select(.tag_name == env.TAG and .draft) | .assets[] | select(.state == "uploaded") | "\(.name) \(.digest) \(.size)"' | LC_ALL=C sort)"
+          test -n "$have"
+          test "$want" = "$have"
+
+      - name: Publish the draft
+        shell: bash
+        env:
+          DRAFT_ID: ${{ steps.draft.outputs.id }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)" = "$COMMIT"
+          # Publish the verified draft by id, not by tag, so a second draft for
+          # the same tag cannot be the one that goes public.
+          gh api --method PATCH "repos/$GH_REPO/releases/$DRAFT_ID" -F draft=false
+
+      - name: Verify the published release
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/assets"
+          want="$(for file in *; do printf '%s sha256:%s %s\n' "$file" "$(sha256sum "$file" | cut -d' ' -f1)" "$(stat -c %s "$file")"; done | LC_ALL=C sort)"
+          have="$(gh api --paginate "repos/$GH_REPO/releases" --jq '.[] | select(.tag_name == env.TAG and (.draft | not)) | .assets[] | select(.state == "uploaded") | "\(.name) \(.digest) \(.size)"' | LC_ALL=C sort)"
+          test -n "$have"
+          test "$want" = "$have"
+
+      # Only the draft this run created and left unpublished is removed; a
+      # published release is never touched. `always()` also covers a cancelled
+      # job; a hard timeout, or a failure inside the draft step after it
+      # created a draft, can still leave one behind, because the run cannot
+      # tell which draft is its own when the count is ambiguous. The next run
+      # refuses the tag until a human removes it.
+      - name: Remove an unpublished draft after a failure
+        if: ${{ always() && steps.draft.outcome == 'success' }}
+        shell: bash
+        env:
+          DRAFT_ID: ${{ steps.draft.outputs.id }}
+        run: |
+          set -euo pipefail
+          test -n "$DRAFT_ID"
+          draft="$(gh api "repos/$GH_REPO/releases/$DRAFT_ID" --jq .draft 2>/dev/null || true)"
+          if [ "$draft" = true ]; then
+            gh api --method DELETE "repos/$GH_REPO/releases/$DRAFT_ID"
+          fi

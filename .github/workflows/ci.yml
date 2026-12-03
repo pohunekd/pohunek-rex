@@ -12,7 +12,10 @@ jobs:
       - uses: actions/checkout@v5
 
       - name: Install the pinned toolchain
-        run: rustup toolchain install 1.99.0 --profile minimal --component clippy --no-self-update
+        run: rustup toolchain install 1.99.0 --profile minimal --component clippy --component rustfmt --no-self-update
+
+      - name: Check formatting
+        run: cargo fmt --all --check
 
       - name: Build
         run: cargo build --workspace --locked
@@ -20,10 +23,44 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+      - name: Test
+        run: cargo test --workspace --locked
+
+      # The release workflow packs with this script; a synthetic tree proves it
+      # produces one set of bytes and a matching checksum on every run. The
+      # macOS job runs the same step so the BSD-tar branch is exercised too.
+      - &release-packaging-test
+        name: Test the release packaging
+        shell: bash
+        run: |
+          set -euo pipefail
+          scratch="$(mktemp -d)"
+          trap 'rm -rf "$scratch"' EXIT
+          name=pohunek-rex-0.0.0-test
+          mkdir -p "$scratch/stage/$name/lua/pohunek-rex" "$scratch/stage/$name/examples"
+          printf '#!/bin/sh\n' > "$scratch/stage/$name/pohunek-rex"
+          chmod 0755 "$scratch/stage/$name/pohunek-rex"
+          printf 'return {}\n' > "$scratch/stage/$name/lua/pohunek-rex/init.lua"
+          printf 'return {}\n' > "$scratch/stage/$name/examples/init.lua"
+          printf 'license\n' > "$scratch/stage/$name/LICENSE"
+          printf 'notice\n' > "$scratch/stage/$name/NOTICE"
+          SOURCE_DATE_EPOCH=1700000000 sh packaging/archive "$scratch/stage" "$name" "$scratch/one"
+          SOURCE_DATE_EPOCH=1700000000 sh packaging/archive "$scratch/stage" "$name" "$scratch/two"
+          if command -v sha256sum >/dev/null 2>&1; then
+            ( cd "$scratch/one" && sha256sum -c "$name.tar.gz.sha256" )
+          else
+            ( cd "$scratch/one" && shasum -a 256 -c "$name.tar.gz.sha256" )
+          fi
+          cmp "$scratch/one/$name.tar.gz" "$scratch/two/$name.tar.gz"
+
   # `pohunek-rex` runs on the Mac app's own Rex server. The host bridge crate
-  # is Linux-only, so this job scopes the commands to `-p pohunek-rex`.
+  # is Linux-only, so this job scopes the commands to `-p pohunek-rex`. The
+  # image is pinned to the one release.yml builds `aarch64-apple-darwin` on:
+  # `macos-latest` had drifted to macOS 26 arm64, a different image than the
+  # release uses, and GitHub did not assign that pool a runner for three
+  # consecutive runs (runner acquisition cancelled after 15 minutes each).
   verify-macos:
-    runs-on: macos-latest
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v5
 
@@ -38,3 +75,7 @@ jobs:
 
       - name: Test
         run: cargo test -p pohunek-rex --locked
+
+      # The BSD-tar and shasum branch of packaging/archive, which the Linux
+      # job cannot reach.
+      - *release-packaging-test

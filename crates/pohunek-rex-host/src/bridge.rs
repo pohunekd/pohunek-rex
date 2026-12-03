@@ -53,6 +53,16 @@ const CONTROL_SUBPROTOCOL: &str = "rex.control.v1";
 const DATA_SUBPROTOCOL: &str = "rex.data.terminal.v1";
 /// The API revision the bridge speaks. `doctor` reports it.
 pub(crate) const API_REVISION: u64 = 24;
+/// The platform string `server.version` reports: the operating system and CPU
+/// the bridge was built for, in the `linux_amd64`/`darwin_arm64` form Rex uses.
+/// A target this bridge does not serve fails to build instead of claiming to
+/// be linux_amd64.
+#[cfg(target_arch = "x86_64")]
+const PLATFORM: &str = "linux_amd64";
+#[cfg(target_arch = "aarch64")]
+const PLATFORM: &str = "linux_arm64";
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+compile_error!("pohunek-rex-host supports x86_64 and aarch64 Linux");
 /// How long a data ticket stays valid.
 const TICKET_TTL: Duration = Duration::from_secs(60);
 /// The largest control message the bridge accepts or sends.
@@ -1269,7 +1279,7 @@ async fn handle_request(
         "help.all" => Ok(help::document()),
         "server.version" => Ok(json!({
             "rex_version": env!("CARGO_PKG_VERSION"),
-            "platform": "linux_amd64",
+            "platform": PLATFORM,
             "commit": option_env!("GIT_COMMIT").unwrap_or(""),
             "dirty": false,
             "api_revision": API_REVISION,
@@ -3071,6 +3081,16 @@ mod tests {
         ));
         std::fs::create_dir(&path).expect("scratch directory");
         path
+    }
+
+    // The first aarch64 release would otherwise tell Rex.app it runs on
+    // linux_amd64, so the platform string follows the compiled target.
+    #[test]
+    fn server_version_reports_the_platform_it_was_built_for() {
+        #[cfg(target_arch = "x86_64")]
+        assert_eq!(PLATFORM, "linux_amd64");
+        #[cfg(target_arch = "aarch64")]
+        assert_eq!(PLATFORM, "linux_arm64");
     }
 
     #[test]
