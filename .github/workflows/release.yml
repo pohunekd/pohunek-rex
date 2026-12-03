@@ -15,14 +15,21 @@ name: Release
 #              uploads the attested set as one artifact;
 #   publish    a tag run only: the single job with `contents: write`. It checks
 #              the asset list and checksums, verifies every attestation, creates
-#              a DRAFT release, uploads exactly those assets, verifies name,
-#              size and digest through the API, and only then publishes. A
-#              failure removes the draft it created, so a visible release is
-#              either complete or absent.
+#              a DRAFT release, requires exactly one draft for the tag, uploads
+#              exactly those assets, verifies name, size and digest through the
+#              API, and only then publishes. A later failure removes the draft
+#              this run created, so a visible release is either complete or
+#              absent; if the draft step itself fails after creating one, the
+#              draft is left for a human because the run cannot tell which
+#              draft is its own, and the next run refuses the tag until it is
+#              removed.
 #
 # A `workflow_dispatch` run on a branch is a dry run: it builds and attests
 # every asset and stops after `attest`, so nothing is published. The first tag,
-# `v0.1.0`, waits for the owner's release GO (plan decision D4).
+# `v0.1.0`, waits for the owner's release GO (plan decision D4). That GO is
+# procedural: no environment or ruleset requires an approval today, and
+# docs/release.md records what is enforced instead and what an owner would set
+# up to make the GO a real gate.
 #
 # Assets per tag `vX.Y.Z`, named the way `releases.config.json` on pohunek.dev
 # expects for the `rex` product:
@@ -398,10 +405,13 @@ jobs:
     needs: [meta, verify, build, attest]
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    # The owner's GO (plan decision D4). The job waits for this environment's
-    # protection rules, so the owner adds required reviewers in the repository
-    # settings; merging the tagged commit and approving this environment are
-    # two separate decisions. A tag that is not on main is refused in `meta`.
+    # The release GO (plan decision D4) is procedural today, not enforced.
+    # This repository has no environments and no rulesets, so GitHub creates
+    # `release` on first use without protection rules and the job waits on
+    # nothing. What the workflow does enforce is the tag/crate-version match,
+    # the main-reachability check in `meta`, and the draft, digest and
+    # provenance checks below. To make the GO a real gate the owner has to add
+    # required reviewers to this environment; docs/release.md records that.
     environment: release
     permissions:
       contents: write
@@ -522,15 +532,28 @@ jobs:
           set -euo pipefail
           gh release create "$TAG" --draft --verify-tag --title "$TAG" \
             --notes-file "$RUNNER_TEMP/notes.md"
-          id="$(gh api "repos/$GH_REPO/releases/tags/$TAG" --jq .id)"
-          test -n "$id"
-          echo "id=$id" >> "$GITHUB_OUTPUT"
+          # `releases/tags/$TAG` can resolve to any release with that tag, and
+          # GitHub allows more than one draft per tag. Take the id from the
+          # draft-filtered list and require exactly one, before any upload: a
+          # wrong draft would publish to the wrong release, which is worse
+          # than a failed run. Two drafts are a hard error on purpose; a human
+          # deletes the extra one because guessing which draft is ours is how
+          # the wrong release gets published.
+          ids="$(gh api --paginate "repos/$GH_REPO/releases" --jq '.[] | select(.tag_name == env.TAG and .draft) | .id')"
+          count="$(printf '%s\n' "$ids" | grep -c . || true)"
+          if [ "$count" != 1 ]; then
+            echo "::error::expected exactly one draft for $TAG after creating it, found $count: ${ids:-none}; delete the extra drafts and rerun"
+            exit 1
+          fi
+          echo "id=$ids" >> "$GITHUB_OUTPUT"
 
       - name: Upload exactly the assets
         shell: bash
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/assets"
+          # The draft step just proved there is exactly one draft for this tag,
+          # so the tag names that draft and nothing else.
           gh release upload "$TAG" ./*
 
       # The draft must hold exactly the downloaded set: same names, digests and
@@ -547,10 +570,14 @@ jobs:
 
       - name: Publish the draft
         shell: bash
+        env:
+          DRAFT_ID: ${{ steps.draft.outputs.id }}
         run: |
           set -euo pipefail
           test "$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)" = "$COMMIT"
-          gh release edit "$TAG" --draft=false
+          # Publish the verified draft by id, not by tag, so a second draft for
+          # the same tag cannot be the one that goes public.
+          gh api --method PATCH "repos/$GH_REPO/releases/$DRAFT_ID" -F draft=false
 
       - name: Verify the published release
         shell: bash
@@ -564,8 +591,10 @@ jobs:
 
       # Only the draft this run created and left unpublished is removed; a
       # published release is never touched. `always()` also covers a cancelled
-      # job; a hard timeout can still leave a draft behind, and the next run
-      # refuses it by name before it uploads anything.
+      # job; a hard timeout, or a failure inside the draft step after it
+      # created a draft, can still leave one behind, because the run cannot
+      # tell which draft is its own when the count is ambiguous. The next run
+      # refuses the tag until a human removes it.
       - name: Remove an unpublished draft after a failure
         if: ${{ always() && steps.draft.outcome == 'success' }}
         shell: bash

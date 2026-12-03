@@ -50,6 +50,10 @@ built on Ubuntu 22.04 and need glibc 2.35 or newer. The first tag,
 `v0.1.0`, is pushed only after the owner's release GO (plan decision D4), so
 until then the binary you run is the one you built from the pinned commit; a
 dry run of the workflow builds and attests every archive without publishing.
+That GO is procedural: the workflow cannot require an approval until an owner
+adds reviewers to its `release` environment, so what is enforced today is the
+tag/version match, the main-reachability check and the draft, digest and
+provenance checks (`docs/release.md` records both sides).
 
 Verify a download on the Linux host. The attestation has to come from this
 repository's release workflow at the tag, not from a dry run on a branch, which
