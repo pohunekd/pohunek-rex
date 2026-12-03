@@ -518,7 +518,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)" = "$COMMIT"
-          existing="$(gh api --paginate "repos/$GH_REPO/releases" --jq '.[] | select(.tag_name == env.TAG) | .id')"
+          existing="$(gh api --paginate "repos/$GH_REPO/releases" --jq '.[] | select(.tag_name == "'"$TAG"'") | .id')"
           test -z "$existing"
 
       # The notes carry the full commit sha and the compatibility row, so a
@@ -590,10 +590,40 @@ jobs:
           # than a failed run. Two drafts are a hard error on purpose; a human
           # deletes the extra one because guessing which draft is ours is how
           # the wrong release gets published.
-          ids="$(gh api --paginate "repos/$GH_REPO/releases" --jq '.[] | select(.tag_name == env.TAG and .draft) | .id')"
+          #
+          # The tag is interpolated into the jq program as a string literal
+          # rather than read with `env.TAG`, so the selector does not depend on
+          # gh's jq environment handling. `meta` has already constrained TAG to
+          # v<X.Y.Z>, so it cannot carry jq syntax.
+          selector='.[] | select(.tag_name == "'"$TAG"'" and .draft) | .id'
+          # The release list can trail the create call, so wait until it shows
+          # the draft before asking the selector for its id. The plain draft
+          # listing is also a guard on the selector: once the list proves a
+          # draft exists, a selector that still matches none is broken, not the
+          # release, and the run must not treat it as absent.
+          listed=0
+          for attempt in 1 2 3 4 5 6 7 8 9 10; do
+            listed="$(gh api --paginate "repos/$GH_REPO/releases" \
+              --jq '.[] | select(.draft) | .tag_name' | grep -c -Fx -- "$TAG" || true)"
+            if [ "$listed" -gt 0 ]; then
+              break
+            fi
+            if [ "$attempt" -lt 10 ]; then
+              sleep 1
+            fi
+          done
+          if [ "$listed" -eq 0 ]; then
+            echo "::error::expected a draft for $TAG after creating it, but the releases list never showed it; refusing to guess"
+            exit 1
+          fi
+          ids="$(gh api --paginate "repos/$GH_REPO/releases" --jq "$selector")"
           count="$(printf '%s\n' "$ids" | grep -c . || true)"
-          if [ "$count" != 1 ]; then
-            echo "::error::expected exactly one draft for $TAG after creating it, found $count: ${ids:-none}; delete the extra drafts and rerun"
+          if [ "$count" -gt 1 ]; then
+            echo "::error::expected exactly one draft for $TAG after creating it, found $count: $ids; delete the extra drafts and rerun"
+            exit 1
+          fi
+          if [ "$count" -eq 0 ]; then
+            echo "::error::a draft for $TAG is visible in the releases list, but the draft selector matched none; refusing to guess"
             exit 1
           fi
           echo "id=$ids" >> "$GITHUB_OUTPUT"
@@ -615,7 +645,7 @@ jobs:
           set -euo pipefail
           cd "$RUNNER_TEMP/assets"
           want="$(for file in *; do printf '%s sha256:%s %s\n' "$file" "$(sha256sum "$file" | cut -d' ' -f1)" "$(stat -c %s "$file")"; done | LC_ALL=C sort)"
-          have="$(gh api --paginate "repos/$GH_REPO/releases" --jq '.[] | select(.tag_name == env.TAG and .draft) | .assets[] | select(.state == "uploaded") | "\(.name) \(.digest) \(.size)"' | LC_ALL=C sort)"
+          have="$(gh api --paginate "repos/$GH_REPO/releases" --jq '.[] | select(.tag_name == "'"$TAG"'" and .draft) | .assets[] | select(.state == "uploaded") | "\(.name) \(.digest) \(.size)"' | LC_ALL=C sort)"
           test -n "$have"
           test "$want" = "$have"
 
@@ -636,7 +666,7 @@ jobs:
           set -euo pipefail
           cd "$RUNNER_TEMP/assets"
           want="$(for file in *; do printf '%s sha256:%s %s\n' "$file" "$(sha256sum "$file" | cut -d' ' -f1)" "$(stat -c %s "$file")"; done | LC_ALL=C sort)"
-          have="$(gh api --paginate "repos/$GH_REPO/releases" --jq '.[] | select(.tag_name == env.TAG and (.draft | not)) | .assets[] | select(.state == "uploaded") | "\(.name) \(.digest) \(.size)"' | LC_ALL=C sort)"
+          have="$(gh api --paginate "repos/$GH_REPO/releases" --jq '.[] | select(.tag_name == "'"$TAG"'" and (.draft | not)) | .assets[] | select(.state == "uploaded") | "\(.name) \(.digest) \(.size)"' | LC_ALL=C sort)"
           test -n "$have"
           test "$want" = "$have"
 
