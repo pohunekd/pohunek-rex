@@ -137,6 +137,8 @@ jobs:
       - name: Resolve the Pohunek pin
         id: pohunek
         shell: bash
+        env:
+          POHUNEK_REPO: zajca/pohunek
         run: |
           set -euo pipefail
           sources="$(grep -F 'source = "git+https://github.com/zajca/pohunek?' Cargo.lock | LC_ALL=C sort -u)"
@@ -156,6 +158,20 @@ jobs:
             tag) version="$value" ;;
             rev)
               version="$(awk '/^name = "pohunek-client"$/{getline; if ($1 == "version") {gsub(/"/, "", $3); print $3}}' Cargo.lock | head -1)"
+              # A revision nobody can place is a mystery, not a pin: it must be
+              # on the core's main. A revision that lives only on a side branch
+              # would build code nobody merged.
+              if ! git fetch -q --no-tags --filter=blob:none \
+                  "https://github.com/$POHUNEK_REPO" \
+                  "+refs/heads/main:refs/remotes/pohunek/main"; then
+                echo "::error::cannot fetch $POHUNEK_REPO main to place the revision $value"
+                exit 1
+              fi
+              if ! git cat-file -e "$value^{commit}" 2>/dev/null \
+                || ! git merge-base --is-ancestor "$value" refs/remotes/pohunek/main; then
+                echo "::error::the pohunek revision $value is not on $POHUNEK_REPO main"
+                exit 1
+              fi
               ;;
             *)
               echo "::error::the pohunek pin is neither a tag nor a rev: '$ref'"
