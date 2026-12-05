@@ -1,5 +1,7 @@
 # pohunek-rex
 
+![A boy in a flat cap and vest, holding a rope coil, stands beside a harnessed rex; codex, claude and hermes racks are hitched to a plough.](assets/rex-hero-1536x512.jpg)
+
 Pohunek sessions in [Rex](https://www.superlogical.com/rex/).
 
 Pohunek is an agent session daemon: it runs agent sessions in PTYs and gives them
